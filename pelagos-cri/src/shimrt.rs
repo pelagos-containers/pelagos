@@ -75,6 +75,72 @@ pub struct ShimConfig {
     /// fails with "the file /pause was not found" otherwise (#609). `None`
     /// sends no rootfs (shims whose sandbox needs none, and unit mocks).
     pub sandbox_image: Option<String>,
+    /// Admission guard for VM runtimes whose guest RAM is file-backed on
+    /// `/dev/shm` (Kata). `None` disables it (#659).
+    pub shm_guard: Option<ShmGuard>,
+}
+
+/// Refuse a Kata sandbox when `/dev/shm` cannot hold its guest RAM (#659).
+///
+/// Kata's guest memory is `memory-backend-file` on `/dev/shm`, a tmpfs capped
+/// at 50% of RAM by default. When it fills, qemu takes SIGBUS and *existing*
+/// sandboxes die with it, so a new pod is refused up front instead.
+#[derive(Debug, Clone)]
+pub struct ShmGuard {
+    pub path: PathBuf,
+    /// Guest RAM assumed when the pod carries no memory limit (observed
+    /// ~590 MiB of shm per control-plane pod).
+    pub default_guest_bytes: u64,
+    /// Headroom kept free on top of the guest RAM.
+    pub margin_bytes: u64,
+}
+
+impl Default for ShmGuard {
+    fn default() -> Self {
+        Self {
+            path: "/dev/shm".into(),
+            default_guest_bytes: 640 << 20,
+            margin_bytes: 256 << 20,
+        }
+    }
+}
+
+impl ShmGuard {
+    /// Bytes this sandbox needs free in the shm mount.
+    pub fn required(&self, memory_limit: i64) -> u64 {
+        let guest = if memory_limit > 0 {
+            memory_limit as u64
+        } else {
+            self.default_guest_bytes
+        };
+        guest.saturating_add(self.margin_bytes)
+    }
+
+    /// `Err(message)` when `free` is below what the sandbox needs.
+    pub fn check(&self, free: u64, memory_limit: i64) -> Result<(), String> {
+        let need = self.required(memory_limit);
+        if free >= need {
+            return Ok(());
+        }
+        Err(format!(
+            "{} has {} MiB free but the sandbox needs {} MiB (guest RAM is file-backed there); \
+             enlarge it (e.g. `mount -o remount,size=70% /dev/shm`) or reduce Kata pod density (#659)",
+            self.path.display(),
+            free >> 20,
+            need >> 20
+        ))
+    }
+
+    /// Free bytes available to unprivileged writers on the mount.
+    pub fn free_bytes(&self) -> std::io::Result<u64> {
+        let c = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
 }
 
 /// Default pause image for shim-backed pods (`--shim-sandbox-image`).
@@ -87,6 +153,7 @@ impl ShimConfig {
             root: "/run/pelagos-cri/shim".into(),
             store: StoreLayout::system(),
             sandbox_image: Some(DEFAULT_SANDBOX_IMAGE.into()),
+            shm_guard: Some(ShmGuard::default()),
         }
     }
 }
@@ -317,6 +384,21 @@ impl ShimRuntime {
             .get(handler)
             .ok_or_else(|| ShimError::UnknownHandler(handler.into()))?
             .clone();
+        if let Some(g) = self
+            .cfg
+            .shm_guard
+            .as_ref()
+            .filter(|_| binary.contains("kata"))
+        {
+            let limit = resources.as_ref().map_or(0, |r| r.memory_limit);
+            match g.free_bytes() {
+                Ok(free) => g.check(free, limit).map_err(ShimError::Spec)?,
+                Err(e) => log::warn!(
+                    "shm guard: cannot stat {}: {e}; not enforcing",
+                    g.path.display()
+                ),
+            }
+        }
         let sbspec = spec::build_sandbox_spec(&SandboxSpecInput {
             sandbox: sb,
             netns_path: Some(netns_path),

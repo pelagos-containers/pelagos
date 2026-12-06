@@ -272,6 +272,7 @@ pub(crate) async fn fixture_with(sandbox_image: Option<&str>) -> Fixture {
         root,
         store,
         sandbox_image: sandbox_image.map(str::to_string),
+        shm_guard: None,
     };
     let rt = Arc::new(ShimRuntime::start(cfg.clone()).await.unwrap());
     Fixture {
@@ -1224,4 +1225,66 @@ fn stale_kata_dirs_are_removed_only_when_nothing_is_mounted_under_them() {
     assert!(removable_kata_dirs(&bases, &"ab".repeat(32), none)
         .0
         .is_empty());
+}
+
+// ── /dev/shm admission guard (#659) ──────────────────────────────────────
+
+#[test]
+fn shm_guard_requires_guest_ram_plus_margin() {
+    let g = ShmGuard {
+        path: "/dev/shm".into(),
+        default_guest_bytes: 600 << 20,
+        margin_bytes: 100 << 20,
+    };
+    // No pod limit: the default guest size applies.
+    assert_eq!(g.required(0), 700 << 20);
+    // A pod limit overrides it.
+    assert_eq!(g.required(2 << 30), (2 << 30) + (100 << 20));
+    assert!(g.check(700 << 20, 0).is_ok());
+    let err = g.check((700 << 20) - 1, 0).unwrap_err();
+    assert!(err.contains("#659") && err.contains("remount"), "{err}");
+}
+
+#[test]
+fn shm_guard_free_bytes_reads_a_real_mount() {
+    let g = ShmGuard {
+        path: std::env::temp_dir(),
+        ..ShmGuard::default()
+    };
+    assert!(g.free_bytes().unwrap() > 0);
+    let missing = ShmGuard {
+        path: "/nonexistent-shm-path".into(),
+        ..ShmGuard::default()
+    };
+    assert!(missing.free_bytes().is_err());
+}
+
+/// A kata-named shim is refused when shm cannot hold it, before any shim is
+/// bootstrapped; a non-kata handler is never subject to the guard.
+#[tokio::test]
+async fn kata_sandbox_refused_when_shm_too_small_but_other_handlers_not() {
+    let f = fixture().await;
+    let kata_bin = f.tmp.path().join("containerd-shim-kata-v2");
+    std::os::unix::fs::symlink(&f.cfg.handlers["fake"], &kata_bin).unwrap();
+    let mut cfg = f.cfg.clone();
+    cfg.handlers
+        .insert("kata".into(), kata_bin.to_string_lossy().into_owned());
+    cfg.root = f.tmp.path().join("rt2");
+    cfg.shm_guard = Some(ShmGuard {
+        path: std::env::temp_dir(),
+        default_guest_bytes: u64::MAX / 2,
+        margin_bytes: 0,
+    });
+    let rt = ShimRuntime::start(cfg).await.unwrap();
+    let sb = sandbox("shmsb1");
+    let err = rt
+        .start_sandbox("kata", &sb, "/run/netns/x", None, None)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("#659"), "{err}");
+    assert!(rt.sandbox("shmsb1").is_err(), "refused sandbox left state");
+    // Non-kata handler passes the guard and starts.
+    rt.start_sandbox("fake", &sandbox("shmsb2"), "/run/netns/x", None, None)
+        .await
+        .unwrap();
 }

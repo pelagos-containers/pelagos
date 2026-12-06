@@ -56,6 +56,10 @@ struct Args {
     /// (`pelagos image pull`). Empty disables it (no sandbox rootfs).
     #[clap(long, default_value = shimrt::DEFAULT_SANDBOX_IMAGE)]
     shim_sandbox_image: String,
+    /// Disable the `/dev/shm` free-space check that refuses a Kata sandbox
+    /// whose file-backed guest RAM would not fit (#659).
+    #[clap(long)]
+    no_shim_shm_guard: bool,
 }
 
 /// Parse `NAME=BINARY` pairs; rejects empty or reserved names.
@@ -223,6 +227,9 @@ async fn async_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let names: Vec<String> = shim_handlers.keys().cloned().collect();
         let mut cfg = shimrt::ShimConfig::system(shim_handlers);
         cfg.sandbox_image = Some(args.shim_sandbox_image.clone()).filter(|s| !s.is_empty());
+        if args.no_shim_shm_guard {
+            cfg.shm_guard = None;
+        }
         let rt = shimrt::ShimRuntime::start(cfg).await?;
         log::info!("shim runtime handlers enabled: {names:?}");
         Some(std::sync::Arc::new(rt))
