@@ -30,6 +30,7 @@ Remaining steps, in order:
 | gVisor `runsc` | Must be on `pelagos-cri`'s `PATH` (the shim looks it up). Put it in `/usr/local/bin`, or set `PATH=` in `/etc/pelagos/cri.env`. |
 | KVM for Kata | `/dev/kvm` must exist on the node. |
 | A CNI config | Shim pods get their netns + CNI ADD before the VM starts; nodes without CNI config and `hostNetwork` pods are rejected. |
+| `/dev/shm` sizing (Kata) | Kata guest RAM is file-backed on `/dev/shm` (~600 MiB per small pod; default tmpfs cap is 50% of RAM). When it fills, qemu gets SIGBUS and **existing** sandboxes die with it (#659), and `available` memory still looks fine. Size it for your density, e.g. `mount -o remount,size=70% /dev/shm` (persist in `/etc/fstab`); the cliff moves in proportion to the cap. `pelagos-cri` refuses a new Kata sandbox when `/dev/shm` free space is below the pod's memory limit (or 640 MiB if none) plus 256 MiB, so the kubelet retries instead of killing running pods. `--no-shim-shm-guard` disables the check. |
 | Pause image | Pulled automatically on first use (`registry.k8s.io/pause:3.10`; `--shim-sandbox-image` to change, empty to disable and pre-pull yourself). |
 
 ## 2. Enable on a node
