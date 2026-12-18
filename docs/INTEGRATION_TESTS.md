@@ -6562,6 +6562,15 @@ rejected; and that both unit templates declare the optional `EnvironmentFile`
 and consume `$PELAGOS_CRI_ARGS`. A failure means enabling a shim handler would
 silently drop operator settings or the units would ignore the file.
 
+#669 additions (still offline, with `MEMINFO`/`SHM_SIZE_KB`/`UNIT_DIR` overrides):
+`add kata=...` stays silent when `/dev/shm` fits `--shm-pods` pods, warns with the
+need and a suggested `--size-dev-shm` percentage when it does not, says to run
+fewer pods when the need exceeds 90% of RAM, and never warns for non-Kata
+handlers; `--size-dev-shm` writes a `Type=oneshot` unit ordered `Before=`
+`pelagos-cri.service` (not an fstab line) and rejects junk or >90% sizes. A
+failure means operators would get no sizing warning, or a unit that applies the
+size too late or never.
+
 ## scripts/test-image-diffids.sh (needs a pelagos store; sudo)
 
 Regression for #632. For a pulled+retagged image and an image built `FROM` a

@@ -37,6 +37,35 @@ $S add pelagos="$B1" --no-restart 2>/dev/null && fail "accepted reserved name"
 $S add kata="$D/missing" --no-restart 2>/dev/null && fail "accepted missing binary"
 $S add kata --no-restart 2>/dev/null && fail "accepted spec without ="
 
+# /dev/shm sizing (#669): 32 GiB node, 16 GiB /dev/shm (the 50% default).
+printf 'MemTotal:       33554432 kB\n' >"$D/meminfo"
+export MEMINFO="$D/meminfo" UNIT_DIR="$D/units"
+export SHM_SIZE_KB=$((16 * 1024 * 1024))
+# 20 pods need 20*640+256 = 13056 MiB: fits in 16 GiB, no warning.
+out=$($S add kata="$B1" --no-restart 2>&1 >/dev/null)
+eq "$out" "" "no warning when /dev/shm is large enough"
+# 30 pods need 19456 MiB > 16384: warns and names the persistent fix (60%).
+out=$($S add kata="$B1" --shm-pods 30 --no-restart 2>&1 >/dev/null)
+echo "$out" | grep -q 'need about 19456 MiB' || fail "no sizing warning: $out"
+echo "$out" | grep -q -- '--size-dev-shm 60%' || fail "warning missing suggested size: $out"
+# Far more pods than the node can hold: tells the operator to run fewer, not to size past 90%.
+out=$($S add kata="$B1" --shm-pods 60 --no-restart 2>&1 >/dev/null)
+echo "$out" | grep -q 'over 90%' || fail "no over-90% warning: $out"
+# Non-Kata handlers are never checked.
+out=$($S add gvisor="$B2" --shm-pods 60 --no-restart 2>&1 >/dev/null)
+eq "$out" "" "non-kata handler must not warn"
+# --size-dev-shm writes a oneshot unit ordered before pelagos-cri, and no fstab.
+$S add kata="$B1" --size-dev-shm 70% --no-restart >/dev/null
+U=$D/units/shm-size.service
+grep -q '^Type=oneshot' "$U" || fail "unit not oneshot"
+grep -q '^Before=.*pelagos-cri.service' "$U" || fail "unit not ordered before pelagos-cri"
+grep -q 'remount,size=70% /dev/shm' "$U" || fail "unit missing remount size"
+# Validation of the size value.
+$S add kata="$B1" --size-dev-shm 95% --no-restart 2>/dev/null && fail "accepted 95%"
+$S add kata="$B1" --size-dev-shm lots --no-restart 2>/dev/null && fail "accepted junk size"
+$S add kata="$B1" --shm-pods x --no-restart 2>/dev/null && fail "accepted junk --shm-pods"
+$S remove kata gvisor --no-restart >/dev/null
+
 # Units consume the variable (systemd expands $VAR in ExecStart).
 for u in pelagos-cri/pelagos-cri-server.service pelagos-cri/pelagos-cri-agent.service pkg/nfpm/pelagos-cri.service; do
   grep -q '^EnvironmentFile=-/etc/pelagos/cri.env' "$u" || fail "$u: no EnvironmentFile"
