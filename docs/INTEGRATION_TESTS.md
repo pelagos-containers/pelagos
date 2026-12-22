@@ -6829,6 +6829,17 @@ asserts a fast command's output comes back unchanged (the bound must not eat res
 `call_timeout_uses_default_without_env` asserts the default applies when
 `PELAGOS_CRI_CALL_TIMEOUT_SECS` is unset. Run with `cargo test -p pelagos-cri invoke::`.
 
+## pelagos-cri image::tests::layers_dir_usage_cold_walk_is_concurrent_and_correct
+
+#678. No root. Builds 40 real layer directories, then calls `layers_dir_usage` cold. It asserts the
+summed size and inode count equal a direct serial `walk_dir_usage` of each layer (the concurrent
+walks lose or double nothing, and the directory passed in is the one walked, not the fixed
+`LAYERS_DIR`). After deleting one layer it asserts the second call equals the total minus that
+layer, which only holds when the remaining layers come from the cache. A failure means the cold
+`ImageFsInfo` walk is wrong or no longer cached, and `crictl`'s 2 s preflight can fail again after
+a CRI restart. Run with `cargo test -p pelagos-cri layers_dir_usage`.
+||||||| 0b8ae76
+
 ## test_state_records_real_exit_time
 
 #679. Requires root and the alpine rootfs. A detached container runs `sleep 1; exit 3`. Four

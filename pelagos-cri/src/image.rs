@@ -160,6 +160,11 @@ fn layer_inode_cache() -> &'static tokio::sync::Mutex<HashMap<String, u64>> {
 /// Computes both from a single [`walk_dir_usage`] pass — not two — since
 /// `layers_dir_usage` below needs both for every digest it sees.
 async fn cached_layer_usage(digest: &str) -> (u64, u64) {
+    cached_layer_usage_in(LAYERS_DIR, digest).await
+}
+
+/// [`cached_layer_usage`] for a layer stored under `dir` rather than `LAYERS_DIR`.
+async fn cached_layer_usage_in(dir: &str, digest: &str) -> (u64, u64) {
     {
         let sizes = layer_size_cache().lock().await;
         let inodes = layer_inode_cache().lock().await;
@@ -167,7 +172,7 @@ async fn cached_layer_usage(digest: &str) -> (u64, u64) {
             return (size, n);
         }
     }
-    let (size, n) = dir_usage(&format!("{LAYERS_DIR}/{digest}")).await;
+    let (size, n) = dir_usage(&format!("{dir}/{digest}")).await;
     layer_size_cache()
         .lock()
         .await
@@ -203,17 +208,51 @@ async fn layers_dir_usage(dir: &str) -> (u64, u64) {
     let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
         return (0, 0);
     };
+    let mut digests = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if let Some(digest) = entry.file_name().to_str() {
+            digests.push(digest.to_string());
+        }
+    }
+    // Cold digests are walked concurrently (bounded): after a CRI restart the
+    // caches are empty, and one serial walk of a node's whole layer store can
+    // outlast crictl's 2 s preflight deadline (#678).
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(LAYER_WALK_CONCURRENCY));
+    let mut walks = tokio::task::JoinSet::new();
+    for digest in digests {
+        let gate = gate.clone();
+        let dir = dir.to_string();
+        walks.spawn(async move {
+            let _permit = gate.acquire_owned().await;
+            cached_layer_usage_in(&dir, &digest).await
+        });
+    }
     let mut used = 0u64;
     let mut inodes = 0u64;
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let Some(digest) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        let (size, n) = cached_layer_usage(&digest).await;
+    while let Some(Ok((size, n))) = walks.join_next().await {
         used += size;
         inodes += n;
     }
     (used, inodes)
+}
+
+/// How many layer directories one `layers_dir_usage` call walks at once.
+const LAYER_WALK_CONCURRENCY: usize = 8;
+
+/// Fill the per-layer size caches in the background at startup, so the first
+/// `ImageFsInfo` (what `crictl`'s preflight and the kubelet call) is a cache
+/// hit instead of a cold walk of the whole layer store (#678).
+pub fn spawn_cache_warmup() {
+    tokio::spawn(async {
+        let started = std::time::Instant::now();
+        let (used, inodes) = layers_dir_usage(LAYERS_DIR).await;
+        log::info!(
+            "image size cache warmed in {:.2}s ({} bytes, {} inodes)",
+            started.elapsed().as_secs_f64(),
+            used,
+            inodes
+        );
+    });
 }
 
 /// Current time in nanoseconds since the Unix epoch (for CRI timestamps).
@@ -676,6 +715,39 @@ mod tests {
         assert_eq!(
             inodes, 14,
             "must sum the cached per-layer inode counts the same way"
+        );
+    }
+
+    /// #678: a cold `layers_dir_usage` over many real layer directories must sum
+    /// every one of them (the walks run concurrently) and agree with a direct
+    /// serial walk, and a second call must be served from the cache.
+    #[tokio::test]
+    async fn layers_dir_usage_cold_walk_is_concurrent_and_correct() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut expect_size = 0u64;
+        let mut expect_inodes = 0u64;
+        let mut first_layer_size = 0u64;
+        for i in 0..40 {
+            let layer = dir.path().join(format!("coldlayer678-{i}"));
+            std::fs::create_dir_all(layer.join("sub")).unwrap();
+            std::fs::write(layer.join("a"), vec![0u8; 100 + i]).unwrap();
+            std::fs::write(layer.join("sub/b"), vec![0u8; 7]).unwrap();
+            let (sz, n) = walk_dir_usage(&layer);
+            if i == 0 {
+                first_layer_size = sz;
+            }
+            expect_size += sz;
+            expect_inodes += n;
+        }
+        let (used, inodes) = layers_dir_usage(dir.path().to_str().unwrap()).await;
+        assert_eq!((used, inodes), (expect_size, expect_inodes));
+        // Remove the layers: a second call can only succeed from the caches.
+        std::fs::remove_dir_all(dir.path().join("coldlayer678-0")).unwrap();
+        let (used2, _) = layers_dir_usage(dir.path().to_str().unwrap()).await;
+        assert_eq!(
+            used2,
+            expect_size - first_layer_size,
+            "warm call must serve the remaining layers from the cache"
         );
     }
 
