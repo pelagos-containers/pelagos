@@ -20762,6 +20762,66 @@ mod tutorial_e2e_p1 {
         cleanup(name);
     }
 
+    /// test_state_records_real_exit_time (#679)
+    ///
+    /// Requires root. A detached container exits ~1 s after start; four seconds
+    /// later `state.json` must carry `finished_at_ns` at the real exit (inside
+    /// the first three seconds), not at the time anyone looked. Failure means the
+    /// watcher no longer records the exit time and the CRI would again report
+    /// the moment it noticed.
+    #[test]
+    #[serial(nat)]
+    fn test_state_records_real_exit_time() {
+        if !is_root() {
+            eprintln!("SKIP test_state_records_real_exit_time: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "exit-time-679";
+        cleanup(name);
+        let epoch_ns = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i64
+        };
+        let t0 = epoch_ns();
+        let status = std::process::Command::new(bin())
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "alpine:3.21",
+                "/bin/sh",
+                "-c",
+                "sleep 1; exit 3",
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("pelagos run --detach");
+        assert!(status.success(), "detached run should exit 0");
+        std::thread::sleep(std::time::Duration::from_secs(4));
+
+        let path = format!("/run/pelagos/containers/{}/state.json", name);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("state.json"))
+                .expect("state.json is JSON");
+        assert_eq!(v["status"], "exited", "state: {}", v);
+        assert_eq!(v["exit_code"], 3, "state: {}", v);
+        let fin = v["finished_at_ns"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("finished_at_ns missing from state: {}", v));
+        assert!(
+            fin >= t0 && fin <= t0 + 3_000_000_000,
+            "finished_at_ns {} should be within 3 s of start {} (exit at ~1 s), not the read time {}",
+            fin,
+            t0,
+            epoch_ns()
+        );
+        cleanup(name);
+    }
+
     /// test_stop_waits_grace_for_init_without_handler (#671)
     ///
     /// Requires root. A pid 1 with no SIGTERM handler (plain `sleep`) ignores the signal

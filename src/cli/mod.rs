@@ -283,6 +283,12 @@ pub struct ContainerState {
     /// `reason: OOMKilled` in ContainerStatus.
     #[serde(default)]
     pub oom_killed: bool,
+    /// Wall-clock time (Unix epoch nanoseconds) at which the container process
+    /// was reaped, written together with `exit_code`. `None` while running, for
+    /// state files from before #679, and when the watcher died without
+    /// recording an exit; readers then fall back to the time they noticed.
+    #[serde(default)]
+    pub finished_at_ns: Option<i64>,
     /// The command run inside the container.
     pub command: Vec<String>,
     /// Path to captured stdout log (detached mode only).
@@ -328,6 +334,15 @@ pub struct ContainerState {
     /// Used by `pelagos-dockerd` to read CPU/memory stats from the cgroup fs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup_name: Option<String>,
+}
+
+/// Current wall-clock time as Unix epoch nanoseconds (see
+/// [`ContainerState::finished_at_ns`]).
+pub fn now_epoch_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
 }
 
 pub fn now_iso8601() -> String {
@@ -954,6 +969,7 @@ mod tests {
                 started_at: "2026-01-01T00:00:00Z".to_string(),
                 exit_code: None,
                 oom_killed: false,
+                finished_at_ns: None,
                 command: vec!["/bin/sh".to_string()],
                 stdout_log: None,
                 stderr_log: None,
@@ -1021,6 +1037,7 @@ mod tests {
             started_at: "2026-01-01T00:00:00Z".to_string(),
             exit_code: None,
             oom_killed: false,
+            finished_at_ns: None,
             command: vec!["/bin/sh".to_string()],
             stdout_log: None,
             stderr_log: None,

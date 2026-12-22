@@ -1344,6 +1344,7 @@ fn spawn_service(
         started_at: now_iso8601(),
         exit_code: None,
         oom_killed: false,
+        finished_at_ns: None,
         command: exe_and_args.clone(),
         stdout_log: Some(stdout_log.to_string_lossy().into_owned()),
         stderr_log: Some(stderr_log.to_string_lossy().into_owned()),
@@ -1471,6 +1472,7 @@ fn spawn_service(
         if let Ok(mut st) = super::read_state(&cn_wait) {
             st.status = ContainerStatus::Exited;
             st.exit_code = exit.ok().and_then(|e| e.code());
+            st.finished_at_ns = Some(super::now_epoch_ns());
             let _ = write_state(&st);
         }
     });

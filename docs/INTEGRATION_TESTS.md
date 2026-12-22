@@ -6838,3 +6838,19 @@ walks lose or double nothing, and the directory passed in is the one walked, not
 layer, which only holds when the remaining layers come from the cache. A failure means the cold
 `ImageFsInfo` walk is wrong or no longer cached, and `crictl`'s 2 s preflight can fail again after
 a CRI restart. Run with `cargo test -p pelagos-cri layers_dir_usage`.
+||||||| 0b8ae76
+
+## test_state_records_real_exit_time
+
+#679. Requires root and the alpine rootfs. A detached container runs `sleep 1; exit 3`. Four
+seconds later `state.json` must say `exited` with exit code 3 and a `finished_at_ns` inside the
+first three seconds after the run began, i.e. the real exit, not the time of the read. A failure
+means the detached watcher stopped recording the exit time, and the CRI would report the moment
+it noticed the exit again (skewing kubelet restart backoff).
+
+## pelagos-cri real_finished_at unit tests
+
+#679. No root. `real_finished_at_prefers_recorded_exit_time` asserts a recorded exit time wins over the
+observation time. `real_finished_at_falls_back_when_absent_or_implausible` asserts `None`, zero,
+negative and future-of-observation values fall back to the observation time (older state files,
+vanished watchers, clock skew). Run with `cargo test -p pelagos-cri real_finished`.

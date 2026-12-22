@@ -89,6 +89,19 @@ struct PelagosContainerState {
     /// as `reason: OOMKilled` in ContainerStatus.
     #[serde(default)]
     oom_killed: bool,
+    /// Real exit time (Unix epoch ns) written by the watcher at reap (#679);
+    /// absent for older state files and for containers whose watcher vanished.
+    #[serde(default)]
+    finished_at_ns: Option<i64>,
+}
+
+/// Exit time to report: the recorded one when it is a plausible, positive
+/// timestamp, else the moment the CRI noticed the exit (#679).
+fn real_finished_at(recorded: Option<i64>, noticed: i64) -> i64 {
+    match recorded {
+        Some(t) if t > 0 && t <= noticed => t,
+        _ => noticed,
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -2816,6 +2829,7 @@ impl RuntimeService for RuntimeSvc {
             if let Some(live) = live {
                 c.exit_code = live.exit_code.unwrap_or(0);
                 c.oom_killed = live.oom_killed;
+                c.finished_at_ns = real_finished_at(live.finished_at_ns, c.finished_at_ns);
             }
             let _ = state::save_container(c);
         }
@@ -2880,7 +2894,7 @@ impl RuntimeService for RuntimeSvc {
                                 c.state = MyContainerState::Exited;
                                 c.exit_code = live.exit_code.unwrap_or(0);
                                 c.oom_killed = live.oom_killed;
-                                c.finished_at_ns = now_ns();
+                                c.finished_at_ns = real_finished_at(live.finished_at_ns, now_ns());
                                 let _ = state::save_container(c);
                             }
                         }
@@ -2975,7 +2989,7 @@ impl RuntimeService for RuntimeSvc {
                         c.state = MyContainerState::Exited;
                         c.exit_code = live.exit_code.unwrap_or(0);
                         c.oom_killed = live.oom_killed;
-                        c.finished_at_ns = now_ns();
+                        c.finished_at_ns = real_finished_at(live.finished_at_ns, now_ns());
                         let _ = state::save_container(c);
                     }
                     st.containers.get(&container_id).cloned().unwrap()
@@ -4081,7 +4095,22 @@ mod tests {
             exit_code: exit,
             cgroup_name: None,
             oom_killed: false,
+            finished_at_ns: None,
         }
+    }
+
+    #[test]
+    fn real_finished_at_prefers_recorded_exit_time() {
+        assert_eq!(real_finished_at(Some(100), 500), 100);
+    }
+
+    #[test]
+    fn real_finished_at_falls_back_when_absent_or_implausible() {
+        assert_eq!(real_finished_at(None, 500), 500);
+        assert_eq!(real_finished_at(Some(0), 500), 500);
+        assert_eq!(real_finished_at(Some(-3), 500), 500);
+        // A recorded time in the future of the observation is clock skew.
+        assert_eq!(real_finished_at(Some(900), 500), 500);
     }
 
     #[test]
