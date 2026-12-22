@@ -557,6 +557,14 @@ fn pid_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 || *libc::__errno_location() == libc::EPERM }
 }
 
+/// Exit code for a container pelagos says has exited but recorded no code for.
+/// Reporting 0 would present an unknown (usually killed) container as a success,
+/// which is what the kubelet showed after a force-kill (#686); use the same
+/// 128 + SIGKILL convention as a vanished container.
+fn exit_code_or_unknown(recorded: Option<i32>) -> i32 {
+    recorded.unwrap_or(VANISHED_EXIT_CODE)
+}
+
 /// Exit code reported for a container whose process vanished without the
 /// watcher recording an exit: 128 + SIGKILL, what the kubelet would see had
 /// the kernel or an operator killed it.
@@ -2856,7 +2864,7 @@ impl RuntimeService for RuntimeSvc {
             c.state = MyContainerState::Exited;
             c.finished_at_ns = now_ns();
             if let Some(live) = live {
-                c.exit_code = live.exit_code.unwrap_or(0);
+                c.exit_code = exit_code_or_unknown(live.exit_code);
                 c.oom_killed = live.oom_killed;
                 c.finished_at_ns = real_finished_at(live.finished_at_ns, c.finished_at_ns);
             }
@@ -2921,7 +2929,7 @@ impl RuntimeService for RuntimeSvc {
                         if live.status == "exited" {
                             if let Some(c) = st.containers.get_mut(&id) {
                                 c.state = MyContainerState::Exited;
-                                c.exit_code = live.exit_code.unwrap_or(0);
+                                c.exit_code = exit_code_or_unknown(live.exit_code);
                                 c.oom_killed = live.oom_killed;
                                 c.finished_at_ns = real_finished_at(live.finished_at_ns, now_ns());
                                 let _ = state::save_container(c);
@@ -3016,7 +3024,7 @@ impl RuntimeService for RuntimeSvc {
                 if live.status == "exited" {
                     if let Some(c) = st.containers.get_mut(&container_id) {
                         c.state = MyContainerState::Exited;
-                        c.exit_code = live.exit_code.unwrap_or(0);
+                        c.exit_code = exit_code_or_unknown(live.exit_code);
                         c.oom_killed = live.oom_killed;
                         c.finished_at_ns = real_finished_at(live.finished_at_ns, now_ns());
                         let _ = state::save_container(c);
@@ -4140,6 +4148,13 @@ mod tests {
         assert_eq!(real_finished_at(Some(-3), 500), 500);
         // A recorded time in the future of the observation is clock skew.
         assert_eq!(real_finished_at(Some(900), 500), 500);
+    }
+
+    #[test]
+    fn exited_without_a_recorded_code_is_not_reported_as_success() {
+        assert_eq!(exit_code_or_unknown(None), 137);
+        assert_eq!(exit_code_or_unknown(Some(0)), 0);
+        assert_eq!(exit_code_or_unknown(Some(3)), 3);
     }
 
     #[test]

@@ -6869,3 +6869,23 @@ migration targets fail with `manifest unknown`). Run with `cargo test -p pelagos
 #662. Needs root, crictl and a running pelagos-cri (the cluster-cri-e2e.sh step). After `crictl inspect` of
 a running container, asserts `"imageRef"` matches `repo@sha256:<64 hex>`. A failure means the end-to-end
 path (create records the image identity, status reports it) regressed, which the unit tests cannot see.
+
+## test_stop_force_kill_records_137
+
+#686. Requires root and the alpine rootfs. A detached `sleep 3600` (pid 1, no SIGTERM handler) is stopped with
+`-t 1`, so the grace expires and the cgroup kill ends it. Asserts state.json says `exited` with
+`exit_code` 137. Before the fix `stop` rewrote a stale copy of the state and left `exit_code` unset, which
+the CRI reported to the kubelet as exit 0, so a killed pod looked successful.
+
+## test_stop_clean_exit_keeps_its_exit_code
+
+#686. Requires root and the alpine rootfs. A workload traps SIGTERM and exits 3 inside the grace period.
+Asserts the recorded `exit_code` stays 3. Guards the opposite failure: the fix for the force-kill case must
+not overwrite the status the watcher recorded.
+
+## pelagos-cri exited_without_a_recorded_code_is_not_reported_as_success / cli::stop finalize tests
+
+#686. No root. `exit_code_or_unknown(None)` is 137 (not 0), real codes pass through. In `cli::stop`,
+`force_killed_container_without_a_record_gets_137` and `recorded_exit_status_is_never_overwritten` assert
+`finalize_stopped_state` fills only gaps. Run with `cargo test --bin pelagos cli::stop` and
+`cargo test -p pelagos-cri exited_without`.
