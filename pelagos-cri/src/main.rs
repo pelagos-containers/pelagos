@@ -185,6 +185,8 @@ async fn async_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     let registry = streaming::new_registry();
 
     cri_metrics::install(args.metrics_addr.parse()?)?;
+    // Warm the image size caches in the background so the first ImageFsInfo is fast (#678).
+    image::spawn_cache_warmup();
     cni::start_semaphore_gauge_sampler();
 
     // Before accepting any kubelet requests, kill container processes that were
