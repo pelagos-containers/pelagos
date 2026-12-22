@@ -406,9 +406,32 @@ fn run_plugin(
         .write_all(config_json.as_bytes())
         .map_err(|e| format!("write stdin to '{}': {}", plugin_type, e))?;
 
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("wait '{}': {}", plugin_type, e))?;
+    // Bounded wait (#673): a hung plugin must not block a sandbox stop forever.
+    let child_pid = child.id() as libc::pid_t;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let limit = crate::invoke::call_timeout(60);
+    let out = match rx.recv_timeout(limit) {
+        Ok(r) => r.map_err(|e| format!("wait '{}': {}", plugin_type, e))?,
+        Err(_) => {
+            // SIGKILL unblocks the waiter thread, which then reaps the child.
+            unsafe { libc::kill(child_pid, libc::SIGKILL) };
+            log::warn!(
+                "CNI {} plugin '{}' did not finish within {}s; killed it",
+                command,
+                plugin_type,
+                limit.as_secs()
+            );
+            return Err(format!(
+                "{} '{}' timed out after {}s",
+                command,
+                plugin_type,
+                limit.as_secs()
+            ));
+        }
+    };
 
     if !out.status.success() {
         return Err(format!(
