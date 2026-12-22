@@ -20624,6 +20624,199 @@ mod tutorial_e2e_p1 {
         cleanup(name);
     }
 
+    /// Start a detached container whose init is `sh` with a SIGTERM handler that
+    /// prints `TERM`, sleeps `cleanup_secs`, prints `graceful-done` and exits 0.
+    /// Returns once the container has printed `started` (the handler is installed).
+    fn start_term_trapper(name: &str, cleanup_secs: u32) {
+        cleanup(name);
+        let script = format!(
+            "trap 'echo TERM; sleep {}; echo graceful-done; exit 0' TERM; echo started; while :; do sleep 1; done",
+            cleanup_secs
+        );
+        let status = std::process::Command::new(bin())
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "alpine:3.21",
+                "/bin/sh",
+                "-c",
+                &script,
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("pelagos run --detach");
+        assert!(status.success(), "detached run should exit 0");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if container_logs(name).contains("started") {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        panic!("container '{}' never printed 'started'", name);
+    }
+
+    fn container_logs(name: &str) -> String {
+        let out = std::process::Command::new(bin())
+            .args(["logs", name])
+            .output()
+            .expect("pelagos logs");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// test_stop_delivers_sigterm_to_workload (#671)
+    ///
+    /// Requires root. `pelagos stop` must deliver SIGTERM to the container's init and
+    /// wait for it: a handler that needs 2 s runs to completion under `stop -t 10`.
+    /// Before the fix the signal went to the pelagos process that created the pid
+    /// namespace (`state.pid`), the wait ended at once and the cgroup kill SIGKILLed the
+    /// workload after ~0.1 s, so the handler never ran.
+    #[test]
+    #[serial(nat)]
+    fn test_stop_delivers_sigterm_to_workload() {
+        if !is_root() {
+            eprintln!("SKIP test_stop_delivers_sigterm_to_workload: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "stop-term-671";
+        start_term_trapper(name, 2);
+
+        let t0 = std::time::Instant::now();
+        let out = std::process::Command::new(bin())
+            .args(["stop", "-t", "10", name])
+            .output()
+            .expect("pelagos stop");
+        let elapsed = t0.elapsed();
+        assert!(
+            out.status.success(),
+            "stop failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let logs = container_logs(name);
+        assert!(
+            logs.contains("TERM"),
+            "the SIGTERM handler never ran; logs: {}",
+            logs.trim()
+        );
+        assert!(
+            logs.contains("graceful-done"),
+            "the handler was cut off before finishing; logs: {}",
+            logs.trim()
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1500)
+                && elapsed < std::time::Duration::from_secs(8),
+            "stop should wait for the 2 s handler, not return at once nor hit the 10 s grace; took {:?}",
+            elapsed
+        );
+        cleanup(name);
+    }
+
+    /// test_stop_grace_expiry_kills_after_signal (#671)
+    ///
+    /// Requires root. A handler that needs 6 s under `stop -t 1`: the workload must
+    /// receive SIGTERM (handler starts) and then be killed when the 1 s grace expires.
+    #[test]
+    #[serial(nat)]
+    fn test_stop_grace_expiry_kills_after_signal() {
+        if !is_root() {
+            eprintln!("SKIP test_stop_grace_expiry_kills_after_signal: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "stop-expiry-671";
+        start_term_trapper(name, 6);
+
+        let t0 = std::time::Instant::now();
+        let out = std::process::Command::new(bin())
+            .args(["stop", "-t", "1", name])
+            .output()
+            .expect("pelagos stop");
+        let elapsed = t0.elapsed();
+        assert!(
+            out.status.success(),
+            "stop failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let logs = container_logs(name);
+        assert!(
+            logs.contains("TERM"),
+            "SIGTERM was not delivered; logs: {}",
+            logs.trim()
+        );
+        assert!(
+            !logs.contains("graceful-done"),
+            "the 6 s handler cannot finish inside a 1 s grace; logs: {}",
+            logs.trim()
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "grace expiry should kill after ~1 s, took {:?}",
+            elapsed
+        );
+        cleanup(name);
+    }
+
+    /// test_stop_waits_grace_for_init_without_handler (#671)
+    ///
+    /// Requires root. A pid 1 with no SIGTERM handler (plain `sleep`) ignores the signal
+    /// (kernel pid-namespace init semantics), so `stop -t 2` must run out the 2 s grace
+    /// before the cgroup kill, as runc/containerd do, instead of dying instantly.
+    #[test]
+    #[serial(nat)]
+    fn test_stop_waits_grace_for_init_without_handler() {
+        if !is_root() {
+            eprintln!("SKIP test_stop_waits_grace_for_init_without_handler: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "stop-nohandler-671";
+        cleanup(name);
+        let status = std::process::Command::new(bin())
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "alpine:3.21",
+                "/bin/sleep",
+                "60",
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("pelagos run --detach");
+        assert!(status.success(), "detached run should exit 0");
+        assert!(
+            wait_for_container(name, 10_000),
+            "container did not appear in ps"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(500));
+
+        let t0 = std::time::Instant::now();
+        let out = std::process::Command::new(bin())
+            .args(["stop", "-t", "2", name])
+            .output()
+            .expect("pelagos stop");
+        let elapsed = t0.elapsed();
+        assert!(
+            out.status.success(),
+            "stop failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(1800)
+                && elapsed < std::time::Duration::from_secs(6),
+            "an init that ignores SIGTERM should be given the 2 s grace, took {:?}",
+            elapsed
+        );
+        cleanup(name);
+    }
+
     /// test_tut_p1_exec_noninteractive
     ///
     /// Requires root. Starts `sleep 60` in detached mode, then runs
