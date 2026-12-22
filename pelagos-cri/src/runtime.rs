@@ -1554,7 +1554,7 @@ impl RuntimeService for RuntimeSvc {
                 );
                 // `pelagos stop` is the single kill path (#459): cgroup kill is
                 // primary, SIGKILL fallback, zombie-proof liveness wait.
-                backend.kill_container(pelagos_name).await;
+                backend.kill_container(pelagos_name, None).await;
                 log::debug!(
                     "StopPodSandbox {} step=stop-container {} DONE",
                     sandbox_id,
@@ -2780,7 +2780,9 @@ impl RuntimeService for RuntimeSvc {
 
         // `pelagos stop` is the single kill path (#459): cgroup kill is primary,
         // SIGKILL fallback, zombie-proof liveness wait.
-        backend.stop_container(&pelagos_name).await;
+        backend
+            .stop_container(&pelagos_name, Some(req.timeout.max(0) as u64))
+            .await;
 
         // Read the real exit state from state.json now that the process has been
         // stopped.  This is critical for native sidecars (#437): when the kubelet
