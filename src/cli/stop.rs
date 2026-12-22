@@ -91,10 +91,35 @@ pub fn cmd_stop(name: &str, time: u64) -> Result<(), Box<dyn std::error::Error>>
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
-    state.status = ContainerStatus::Exited;
-    write_state(&state)?;
+    // The detached watcher records the real exit status when it reaps the
+    // container. Give it a moment, then take its record instead of overwriting it
+    // with the stale copy read at the top of this function (#686): that overwrite
+    // left `exit_code` unset after a force-kill, and the CRI turned "unset" into 0.
+    if state.watcher_pid > 1 {
+        let watcher_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while is_live_process(state.watcher_pid) && std::time::Instant::now() < watcher_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let fresh = read_state(name).unwrap_or(state);
+    let final_state = finalize_stopped_state(fresh);
+    write_state(&final_state)?;
 
     Ok(())
+}
+
+/// Exit code recorded for a container we killed ourselves and for which the
+/// watcher left no status: 128 + SIGKILL, what containerd reports.
+const FORCE_KILLED_EXIT_CODE: i32 = 137;
+
+/// State to persist once `stop` has killed the container. A status the watcher
+/// already recorded (real `exit_code`, `finished_at_ns`) is kept; only gaps are
+/// filled, so a clean exit during the grace period is never rewritten (#686).
+fn finalize_stopped_state(mut st: super::ContainerState) -> super::ContainerState {
+    st.status = ContainerStatus::Exited;
+    st.exit_code.get_or_insert(FORCE_KILLED_EXIT_CODE);
+    st.finished_at_ns.get_or_insert_with(super::now_epoch_ns);
+    st
 }
 
 /// Host pid of the container's init: the process that is pid 1 in its own pid
@@ -288,6 +313,55 @@ fn parse_signal(s: &str) -> libc::c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn running_state() -> crate::cli::ContainerState {
+        crate::cli::ContainerState {
+            name: "c".into(),
+            rootfs: "r".into(),
+            status: ContainerStatus::Running,
+            pid: 10,
+            watcher_pid: 9,
+            started_at: "2026-01-01T00:00:00Z".into(),
+            exit_code: None,
+            oom_killed: false,
+            finished_at_ns: None,
+            command: vec![],
+            stdout_log: None,
+            stderr_log: None,
+            bridge_ip: None,
+            network_ips: Default::default(),
+            health: None,
+            health_config: None,
+            spawn_config: None,
+            labels: Default::default(),
+            mnt_ns_inode: None,
+            upper_dir: None,
+            network_ns_name: None,
+            cgroup_name: None,
+        }
+    }
+
+    /// #686: a force-killed container with no recorded status gets 137, not "unset"
+    /// (which the CRI used to report as exit 0), and a finish time.
+    #[test]
+    fn force_killed_container_without_a_record_gets_137() {
+        let st = finalize_stopped_state(running_state());
+        assert_eq!(st.status, ContainerStatus::Exited);
+        assert_eq!(st.exit_code, Some(137));
+        assert!(st.finished_at_ns.is_some());
+    }
+
+    /// #686: what the watcher recorded wins: a clean exit during the grace period
+    /// keeps its code and time.
+    #[test]
+    fn recorded_exit_status_is_never_overwritten() {
+        let mut st = running_state();
+        st.exit_code = Some(3);
+        st.finished_at_ns = Some(123);
+        let st = finalize_stopped_state(st);
+        assert_eq!(st.exit_code, Some(3));
+        assert_eq!(st.finished_at_ns, Some(123));
+    }
 
     #[test]
     fn nspid_of_a_namespace_init_is_detected() {

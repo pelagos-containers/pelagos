@@ -20822,6 +20822,96 @@ mod tutorial_e2e_p1 {
         cleanup(name);
     }
 
+    /// Read `exit_code` from a container's state.json (None when unset).
+    fn state_exit_code(name: &str) -> Option<i64> {
+        let path = format!("/run/pelagos/containers/{}/state.json", name);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("state.json"))
+                .expect("state.json is JSON");
+        assert_eq!(v["status"], "exited", "state: {}", v);
+        v["exit_code"].as_i64()
+    }
+
+    /// test_stop_force_kill_records_137 (#686)
+    ///
+    /// Requires root. A pid 1 with no SIGTERM handler is force-killed after the
+    /// grace expires; state.json must then say exit code 137 (128 + SIGKILL), not
+    /// leave it unset, which the CRI reported to the kubelet as exit 0.
+    #[test]
+    #[serial(nat)]
+    fn test_stop_force_kill_records_137() {
+        if !is_root() {
+            eprintln!("SKIP test_stop_force_kill_records_137: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "stop-137-686";
+        cleanup(name);
+        let status = std::process::Command::new(bin())
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "alpine:3.21",
+                "sleep",
+                "3600",
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("pelagos run --detach");
+        assert!(status.success());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let out = std::process::Command::new(bin())
+            .args(["stop", "-t", "1", name])
+            .output()
+            .expect("pelagos stop");
+        assert!(out.status.success());
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(state_exit_code(name), Some(137));
+        cleanup(name);
+    }
+
+    /// test_stop_clean_exit_keeps_its_exit_code (#686)
+    ///
+    /// Requires root. A workload that handles SIGTERM and exits 3 inside the grace
+    /// period must keep exit code 3: `stop` must not overwrite the watcher's record.
+    #[test]
+    #[serial(nat)]
+    fn test_stop_clean_exit_keeps_its_exit_code() {
+        if !is_root() {
+            eprintln!("SKIP test_stop_clean_exit_keeps_its_exit_code: requires root");
+            return;
+        }
+        ensure_alpine();
+        let name = "stop-exit3-686";
+        cleanup(name);
+        let status = std::process::Command::new(bin())
+            .args([
+                "run",
+                "--detach",
+                "--name",
+                name,
+                "alpine:3.21",
+                "/bin/sh",
+                "-c",
+                "trap 'exit 3' TERM; echo started; while :; do sleep 1; done",
+            ])
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("pelagos run --detach");
+        assert!(status.success());
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let out = std::process::Command::new(bin())
+            .args(["stop", "-t", "10", name])
+            .output()
+            .expect("pelagos stop");
+        assert!(out.status.success());
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert_eq!(state_exit_code(name), Some(3));
+        cleanup(name);
+    }
+
     /// test_stop_waits_grace_for_init_without_handler (#671)
     ///
     /// Requires root. A pid 1 with no SIGTERM handler (plain `sleep`) ignores the signal
