@@ -712,12 +712,31 @@ fn container_to_proto(c: &CriContainer) -> crate::cri::Container {
             annotations: HashMap::new(),
             ..Default::default()
         }),
-        image_ref: c.image.clone(),
+        image_ref: reported_image_ref(c),
         state: cri_container_state_val(&c.state),
         created_at: c.created_at_ns,
         labels: c.labels.clone(),
         annotations: c.annotations.clone(),
-        image_id: c.image.clone(),
+        image_id: reported_image_id(c),
+    }
+}
+
+/// `image_ref` to report: the pullable `repo@manifest-digest` when known, else
+/// the image string the container was created with (older records, #662).
+fn reported_image_ref(c: &CriContainer) -> String {
+    if c.image_pullable_ref.is_empty() {
+        c.image.clone()
+    } else {
+        c.image_pullable_ref.clone()
+    }
+}
+
+/// `image_id` to report: the config digest when known, else the creation string.
+fn reported_image_id(c: &CriContainer) -> String {
+    if c.image_id.is_empty() {
+        c.image.clone()
+    } else {
+        c.image_id.clone()
     }
 }
 
@@ -1889,6 +1908,14 @@ impl RuntimeService for RuntimeSvc {
             .ok_or_else(|| Status::invalid_argument("missing container metadata"))?;
 
         let image_ref = config.image.map(|s| s.image).unwrap_or_default();
+        // Record the image's real identity now (#662): ContainerStatus reports the
+        // pullable `repo@manifest-digest` as image_ref and the config digest as
+        // image_id, like containerd, instead of echoing whatever the kubelet sent.
+        let (image_id, image_pullable_ref) =
+            match crate::image::image_identity(&self.state, &image_ref).await {
+                Some((id, pullable)) => (id, pullable.unwrap_or_default()),
+                None => (String::new(), String::new()),
+            };
 
         let id = generate_id();
         let pelagos_name = format!("pcri-{}", &id[..12]);
@@ -2212,6 +2239,8 @@ impl RuntimeService for RuntimeSvc {
             name: meta.name.clone(),
             attempt: meta.attempt,
             image: image_ref,
+            image_id,
+            image_pullable_ref,
             entrypoint: config.command.clone(),
             args: config.args.clone(),
             envs,
@@ -3046,7 +3075,7 @@ impl RuntimeService for RuntimeSvc {
                 annotations: HashMap::new(),
                 ..Default::default()
             }),
-            image_ref: container.image.clone(),
+            image_ref: reported_image_ref(&container),
             // Kubernetes surfaces this verbatim (pod status, `kubectl describe`).
             // An OOM-killed container must report "OOMKilled" (#343); otherwise the
             // kill is misattributed to a generic Error and memory-limit debugging
@@ -3089,7 +3118,7 @@ impl RuntimeService for RuntimeSvc {
                 .collect(),
             log_path: full_log_path,
             resources: None,
-            image_id: container.image.clone(),
+            image_id: reported_image_id(&container),
             user: None,
             stop_signal: 0,
         };
@@ -5473,6 +5502,25 @@ mod tests {
             .get_container_events(Request::new(GetEventsRequest {}))
             .await;
         assert_eq!(r.err().unwrap().code(), tonic::Code::Unimplemented);
+    }
+
+    /// #662: the CRI must report the pullable `repo@manifest-digest` as image_ref
+    /// and the config digest as image_id (what containerd does), falling back to
+    /// the creation string for records that predate the fields.
+    #[test]
+    fn reported_image_identity_prefers_resolved_and_falls_back() {
+        let mut c = make_container("c1", "s1", false);
+        c.image = "reg:5004/arc/guest:v1".into();
+        // Older record: nothing resolved, echo what the kubelet sent.
+        assert_eq!(reported_image_ref(&c), "reg:5004/arc/guest:v1");
+        assert_eq!(reported_image_id(&c), "reg:5004/arc/guest:v1");
+        c.image_id = "sha256:config".into();
+        c.image_pullable_ref = "reg:5004/arc/guest@sha256:manifest".into();
+        assert_eq!(reported_image_ref(&c), "reg:5004/arc/guest@sha256:manifest");
+        assert_eq!(reported_image_id(&c), "sha256:config");
+        let p = container_to_proto(&c);
+        assert_eq!(p.image_ref, "reg:5004/arc/guest@sha256:manifest");
+        assert_eq!(p.image_id, "sha256:config");
     }
 
     #[tokio::test]

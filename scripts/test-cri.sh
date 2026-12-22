@@ -398,6 +398,14 @@ step "C6: Container status"
 
 OUT=$($CRICTL inspect "$CONTAINER_ID" 2>&1)
 check_contains "crictl inspect: state=CONTAINER_RUNNING" "$OUT" "CONTAINER_RUNNING"
+# #662: imageRef must be a pullable repo@sha256:<manifest digest>, not the config digest,
+# or consumers that pin by it (KubeVirt migration) get 'manifest unknown'.
+if echo "$OUT" | grep -Eq '"imageRef": "[^"]+@sha256:[0-9a-f]{64}"'; then
+    pass "crictl inspect: imageRef is a pullable repo@sha256 reference (#662)"
+else
+    fail "crictl inspect: imageRef is a pullable repo@sha256 reference (#662)"
+    echo "$OUT" | grep -i '"imageRef"'
+fi
 
 # ── Vanished container (#581) ────────────────────────────────────────────────
 # Only the watcher writes `exited` into state.json. SIGKILL the container AND its

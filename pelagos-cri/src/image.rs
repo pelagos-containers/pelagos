@@ -604,6 +604,39 @@ impl ImageService for ImageSvc {
     }
 }
 
+/// What the image store knows about `r` (a tag, a repo digest, the config digest
+/// or the manifest digest): `(image id, pullable repo digest)`. The id is the
+/// config digest (`ImageStatus.image.id`); the pullable reference is
+/// `repo@sha256:<manifest digest>`, preferring the repo `r` itself names.
+/// `None` when the store has no such image (#662).
+pub(crate) async fn image_identity(state: &AppState, r: &str) -> Option<(String, Option<String>)> {
+    if r.is_empty() {
+        return None;
+    }
+    let svc = ImageSvc {
+        state: state.clone(),
+    };
+    let images: Vec<Image> = svc
+        .aggregate_unsized()
+        .await
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    let img = ImageSvc::match_image(&images, r)?;
+    Some((img.id.clone(), pick_repo_digest(&img.repo_digests, r)))
+}
+
+/// The repo digest to report for `r`: one in the same repo when there are
+/// several (an image pulled under two names), else the first.
+fn pick_repo_digest(repo_digests: &[String], r: &str) -> Option<String> {
+    let want = repo_of(r);
+    repo_digests
+        .iter()
+        .find(|d| repo_of(d) == want)
+        .or_else(|| repo_digests.first())
+        .cloned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,6 +655,24 @@ mod tests {
     /// length), not traversed into its target, matching `du`'s default
     /// `lstat`-based behavior; the hard link is NOT double-counted, matching
     /// `du`'s real `(dev, ino)` dedup.
+    #[test]
+    fn pick_repo_digest_prefers_the_named_repo() {
+        let ds = vec![
+            "ghcr.io/o/app@sha256:aaa".to_string(),
+            "192.168.1.2:5004/arc/guest@sha256:bbb".to_string(),
+        ];
+        assert_eq!(
+            pick_repo_digest(&ds, "192.168.1.2:5004/arc/guest:v1").as_deref(),
+            Some("192.168.1.2:5004/arc/guest@sha256:bbb")
+        );
+        // The config digest names no repo: first wins.
+        assert_eq!(
+            pick_repo_digest(&ds, "sha256:ccc").as_deref(),
+            Some("ghcr.io/o/app@sha256:aaa")
+        );
+        assert_eq!(pick_repo_digest(&[], "x"), None);
+    }
+
     #[test]
     fn walk_dir_usage_matches_du_semantics() {
         let dir = tempfile::tempdir().unwrap();

@@ -268,6 +268,14 @@ pub struct CriContainer {
     #[serde(default)]
     pub attempt: u32,
     pub image: String,
+    /// Image id (config digest) the container runs, as `ImageStatus.image.id`
+    /// reports it; empty for records from before #662.
+    #[serde(default)]
+    pub image_id: String,
+    /// Pullable `repo@sha256:<manifest digest>` of that image (what containerd
+    /// reports as `image_ref`); empty when unresolved or for older records (#662).
+    #[serde(default)]
+    pub image_pullable_ref: String,
     /// CRI `command` field — overrides image ENTRYPOINT.
     pub entrypoint: Vec<String>,
     /// CRI `args` field — overrides image CMD.
