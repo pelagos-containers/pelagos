@@ -4,7 +4,7 @@
 //!   1. SIGTERM (or container-configured stop signal) — courtesy, allows graceful shutdown.
 //!      Skipped when `--time 0` is passed (immediate kill path).
 //!      The signal goes to the **container's init** (the process that is pid 1 in the
-//!      container's own pid namespace), found through the cgroup (#671). `state.pid` is
+//!      container's own pid namespace), found below `state.pid` (#671). `state.pid` is
 //!      the pelagos process that created that namespace, not the workload: signalling it
 //!      ended the grace wait at once and the cgroup kill below then SIGKILLed the
 //!      application without it ever seeing the signal. If no namespace init is found
@@ -51,11 +51,7 @@ pub fn cmd_stop(name: &str, time: u64) -> Result<(), Box<dyn std::error::Error>>
     // Skipped when time=0 (caller wants an immediate kill).
     //
     // Target the container's init, not `state.pid` (#671): see the module comment.
-    let target = state
-        .cgroup_name
-        .as_deref()
-        .and_then(find_container_init)
-        .unwrap_or(pid);
+    let target = find_container_init(pid, state.cgroup_name.as_deref()).unwrap_or(pid);
     if time > 0 && target > 1 {
         let stop_sig = state
             .spawn_config
@@ -102,20 +98,90 @@ pub fn cmd_stop(name: &str, time: u64) -> Result<(), Box<dyn std::error::Error>>
 }
 
 /// Host pid of the container's init: the process that is pid 1 in its own pid
-/// namespace, found by scanning the container's cgroup subtree (#671).
+/// namespace (#671).
 ///
-/// `cgroup_name` is relative to `/sys/fs/cgroup`, as stored in the container state.
-/// A process is a namespace init when the last entry of its `NSpid:` line in
-/// `/proc/<pid>/status` is 1 and it has at least two entries (a pid in the host
-/// namespace and one in its own). When several qualify (a container that itself
-/// runs containers) the shallowest, i.e. the one with the fewest `NSpid` entries,
-/// is the container's own init. Returns `None` when nothing qualifies (shared host
-/// pid namespace, cgroup absent) so the caller falls back to `state.pid`.
-fn find_container_init(cgroup_name: &str) -> Option<i32> {
-    let dir = std::path::Path::new("/sys/fs/cgroup").join(cgroup_name.trim_start_matches('/'));
+/// `state.pid` is the pelagos process that created that namespace; the workload's
+/// init is its descendant, so the process tree below `state.pid` is searched first
+/// (standalone containers have no `cgroup_name` in their state, so the cgroup cannot
+/// be relied on). If nothing is found there, the container's cgroup subtree is
+/// scanned (`cgroup_name` is relative to `/sys/fs/cgroup`). Returns `None` when no
+/// namespace init exists (e.g. a shared host pid namespace) so the caller falls back
+/// to `state.pid`.
+fn find_container_init(state_pid: i32, cgroup_name: Option<&str>) -> Option<i32> {
+    if state_pid > 1 {
+        let children = proc_children_map();
+        if let Some(pid) = shallowest_ns_init(state_pid, &children, &|p| {
+            std::fs::read_to_string(format!("/proc/{}/status", p))
+                .map(|s| parse_nspid(&s))
+                .unwrap_or_default()
+        }) {
+            return Some(pid);
+        }
+    }
+    let cg = cgroup_name?.trim_start_matches('/');
+    if cg.is_empty() {
+        return None; // never scan the root cgroup
+    }
+    let dir = std::path::Path::new("/sys/fs/cgroup").join(cg);
     let mut best: Option<(usize, i32)> = None;
     scan_cgroup_for_ns_init(&dir, 0, &mut best);
     best.map(|(_, pid)| pid)
+}
+
+/// ppid -> children for every process, from one pass over `/proc/*/stat`.
+fn proc_children_map() -> std::collections::HashMap<i32, Vec<i32>> {
+    let mut map: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for e in rd.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", pid)) {
+            // "pid (comm) S ppid ..." — comm may contain spaces and parens, so split after the last ')'.
+            if let Some(rest) = stat.rsplit_once(')').map(|(_, r)| r) {
+                if let Some(ppid) = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|t| t.parse::<i32>().ok())
+                {
+                    map.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Breadth-first search below `root` (not including it) for the shallowest process
+/// that is a pid-namespace init according to `nspid_of`. At most four levels deep.
+fn shallowest_ns_init(
+    root: i32,
+    children: &std::collections::HashMap<i32, Vec<i32>>,
+    nspid_of: &dyn Fn(i32) -> Vec<i32>,
+) -> Option<i32> {
+    let mut level = vec![root];
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for p in &level {
+            next.extend(children.get(p).into_iter().flatten().copied());
+        }
+        let mut found: Vec<i32> = next
+            .iter()
+            .copied()
+            .filter(|&c| is_ns_init(&nspid_of(c)))
+            .collect();
+        if !found.is_empty() {
+            found.sort_unstable();
+            return found.first().copied();
+        }
+        if next.is_empty() {
+            return None;
+        }
+        level = next;
+    }
+    None
 }
 
 fn scan_cgroup_for_ns_init(dir: &std::path::Path, depth: u32, best: &mut Option<(usize, i32)>) {
@@ -258,5 +324,43 @@ mod tests {
     fn missing_or_garbled_nspid_is_not_an_init() {
         assert!(!is_ns_init(&parse_nspid("Name:\tsh\n")));
         assert!(!is_ns_init(&parse_nspid("NSpid:\n")));
+    }
+
+    fn tree(edges: &[(i32, i32)]) -> std::collections::HashMap<i32, Vec<i32>> {
+        let mut m: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+        for (p, c) in edges {
+            m.entry(*p).or_default().push(*c);
+        }
+        m
+    }
+
+    #[test]
+    fn init_is_the_namespace_init_below_state_pid() {
+        // 100 = state.pid (pelagos run), 101 = workload init [101,1], 102 = its child [102,7]
+        let t = tree(&[(100, 101), (101, 102)]);
+        let nspid = |p: i32| match p {
+            101 => vec![101, 1],
+            102 => vec![102, 7],
+            _ => vec![p],
+        };
+        assert_eq!(shallowest_ns_init(100, &t, &nspid), Some(101));
+    }
+
+    #[test]
+    fn no_namespace_init_below_state_pid_means_fall_back() {
+        // shared host pid namespace: every descendant has a single NSpid entry
+        let t = tree(&[(100, 101), (101, 102)]);
+        assert_eq!(shallowest_ns_init(100, &t, &|p| vec![p]), None);
+    }
+
+    #[test]
+    fn shallowest_init_wins_over_a_nested_one() {
+        let t = tree(&[(100, 101), (101, 102)]);
+        let nspid = |p: i32| match p {
+            101 => vec![101, 1],
+            102 => vec![102, 5, 1],
+            _ => vec![p],
+        };
+        assert_eq!(shallowest_ns_init(100, &t, &nspid), Some(101));
     }
 }
