@@ -6854,3 +6854,18 @@ it noticed the exit again (skewing kubelet restart backoff).
 observation time. `real_finished_at_falls_back_when_absent_or_implausible` asserts `None`, zero,
 negative and future-of-observation values fall back to the observation time (older state files,
 vanished watchers, clock skew). Run with `cargo test -p pelagos-cri real_finished`.
+
+## pelagos-cri reported_image_identity_prefers_resolved_and_falls_back / pick_repo_digest_prefers_the_named_repo
+
+#662. No root. The CRI must report the pullable `repo@sha256:<manifest digest>` as `image_ref` and the
+config digest as `image_id` (containerd's convention), falling back to the creation string for state
+records written before the fields existed. `pick_repo_digest` must choose the digest of the repo the
+requested name refers to when an image has several repo digests. A failure means ContainerStatus again
+echoes the kubelet's string or the config digest, and `<repo>@<imageID>` is not pullable (KubeVirt
+migration targets fail with `manifest unknown`). Run with `cargo test -p pelagos-cri reported_image pick_repo`.
+
+## scripts/test-cri.sh C6 "imageRef is a pullable repo@sha256 reference (#662)"
+
+#662. Needs root, crictl and a running pelagos-cri (the cluster-cri-e2e.sh step). After `crictl inspect` of
+a running container, asserts `"imageRef"` matches `repo@sha256:<64 hex>`. A failure means the end-to-end
+path (create records the image identity, status reports it) regressed, which the unit tests cannot see.
