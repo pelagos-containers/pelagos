@@ -268,7 +268,10 @@ mod roundtrip {
         let mut p = StartParams {
             binary: script.to_string_lossy().into_owned(),
             namespace: "k8s.io".into(),
-            id: "c".into(),
+            // Unique per run and per start: as root on a systemd host `start`
+            // wraps the shim in a real `pelagos-shim-<id>.scope`, and a reused
+            // id collides with the scope the previous start left loaded (#677).
+            id: format!("sink-{}-a", std::process::id()),
             address: "/run/containerd.sock".into(),
             ttrpc_address: sink.address(),
             publish_binary: placeholder_publish_binary(),
@@ -300,6 +303,7 @@ mod roundtrip {
         // Empty ttrpc_address: never inherit someone else's sink.
         std::env::set_var("TTRPC_ADDRESS", "/some/other/sink");
         p.ttrpc_address = String::new();
+        p.id = format!("sink-{}-b", std::process::id());
         bootstrap::start(&p, Duration::from_secs(10)).await.unwrap();
         std::env::remove_var("TTRPC_ADDRESS");
         assert_eq!(
