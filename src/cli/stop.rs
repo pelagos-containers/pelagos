@@ -1,8 +1,14 @@
 //! `pelagos stop` — graceful shutdown with cgroup kill as the authoritative termination.
 //!
-//! Kill order (#459):
+//! Kill order (#459, #671):
 //!   1. SIGTERM (or container-configured stop signal) — courtesy, allows graceful shutdown.
 //!      Skipped when `--time 0` is passed (immediate kill path).
+//!      The signal goes to the **container's init** (the process that is pid 1 in the
+//!      container's own pid namespace), found through the cgroup (#671). `state.pid` is
+//!      the pelagos process that created that namespace, not the workload: signalling it
+//!      ended the grace wait at once and the cgroup kill below then SIGKILLed the
+//!      application without it ever seeing the signal. If no namespace init is found
+//!      (e.g. a container sharing the host pid namespace) `state.pid` is used as before.
 //!   2. Cgroup kill — unconditional after the grace period.  Kills the entire cgroup
 //!      subtree: main pid, forked descendants, setsid'd processes, reparented orphans.
 //!      Port release happens here: sockets are closed when the process exits (transitions
@@ -43,17 +49,24 @@ pub fn cmd_stop(name: &str, time: u64) -> Result<(), Box<dyn std::error::Error>>
 
     // Phase 1: Graceful shutdown via SIGTERM (or image-configured stop signal).
     // Skipped when time=0 (caller wants an immediate kill).
-    if time > 0 && pid > 1 {
+    //
+    // Target the container's init, not `state.pid` (#671): see the module comment.
+    let target = state
+        .cgroup_name
+        .as_deref()
+        .and_then(find_container_init)
+        .unwrap_or(pid);
+    if time > 0 && target > 1 {
         let stop_sig = state
             .spawn_config
             .as_ref()
             .and_then(|sc| sc.stop_signal.as_deref())
             .map(parse_signal)
             .unwrap_or(libc::SIGTERM);
-        unsafe { libc::kill(pid, stop_sig) };
+        unsafe { libc::kill(target, stop_sig) };
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(time);
-        while is_live_process(pid) && std::time::Instant::now() < deadline {
+        while is_live_process(target) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
     }
@@ -86,6 +99,67 @@ pub fn cmd_stop(name: &str, time: u64) -> Result<(), Box<dyn std::error::Error>>
     write_state(&state)?;
 
     Ok(())
+}
+
+/// Host pid of the container's init: the process that is pid 1 in its own pid
+/// namespace, found by scanning the container's cgroup subtree (#671).
+///
+/// `cgroup_name` is relative to `/sys/fs/cgroup`, as stored in the container state.
+/// A process is a namespace init when the last entry of its `NSpid:` line in
+/// `/proc/<pid>/status` is 1 and it has at least two entries (a pid in the host
+/// namespace and one in its own). When several qualify (a container that itself
+/// runs containers) the shallowest, i.e. the one with the fewest `NSpid` entries,
+/// is the container's own init. Returns `None` when nothing qualifies (shared host
+/// pid namespace, cgroup absent) so the caller falls back to `state.pid`.
+fn find_container_init(cgroup_name: &str) -> Option<i32> {
+    let dir = std::path::Path::new("/sys/fs/cgroup").join(cgroup_name.trim_start_matches('/'));
+    let mut best: Option<(usize, i32)> = None;
+    scan_cgroup_for_ns_init(&dir, 0, &mut best);
+    best.map(|(_, pid)| pid)
+}
+
+fn scan_cgroup_for_ns_init(dir: &std::path::Path, depth: u32, best: &mut Option<(usize, i32)>) {
+    if depth > 4 {
+        return;
+    }
+    if let Ok(procs) = std::fs::read_to_string(dir.join("cgroup.procs")) {
+        for pid in procs.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+            let Ok(status) = std::fs::read_to_string(format!("/proc/{}/status", pid)) else {
+                continue;
+            };
+            let ns = parse_nspid(&status);
+            if is_ns_init(&ns) && best.map_or(true, |(len, _)| ns.len() < len) {
+                *best = Some((ns.len(), pid));
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                scan_cgroup_for_ns_init(&e.path(), depth + 1, best);
+            }
+        }
+    }
+}
+
+/// The `NSpid:` line of `/proc/<pid>/status` as numbers (outermost namespace first).
+fn parse_nspid(status: &str) -> Vec<i32> {
+    status
+        .lines()
+        .find(|l| l.starts_with("NSpid:"))
+        .map(|l| {
+            l.split_whitespace()
+                .skip(1)
+                .filter_map(|t| t.parse::<i32>().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// True when `ns` (an `NSpid` list) describes a pid-namespace init: seen from at
+/// least two namespaces and pid 1 in the innermost.
+fn is_ns_init(ns: &[i32]) -> bool {
+    ns.len() >= 2 && ns.last() == Some(&1)
 }
 
 /// True only if the process exists AND is not a zombie.
@@ -142,5 +216,47 @@ fn parse_signal(s: &str) -> libc::c_int {
         "XFSZ" => libc::SIGXFSZ,
         "WINCH" => libc::SIGWINCH,
         _ => s.parse::<libc::c_int>().unwrap_or(libc::SIGTERM),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nspid_of_a_namespace_init_is_detected() {
+        let st = "Name:\tsh\nNSpid:\t18053\t1\nThreads:\t1\n";
+        assert_eq!(parse_nspid(st), vec![18053, 1]);
+        assert!(is_ns_init(&parse_nspid(st)));
+    }
+
+    #[test]
+    fn host_namespace_process_is_not_a_namespace_init() {
+        // A process in the host pid namespace has a single NSpid entry, even for pid 1.
+        assert!(!is_ns_init(&parse_nspid("NSpid:\t1\n")));
+        assert!(!is_ns_init(&parse_nspid("NSpid:\t4242\n")));
+    }
+
+    #[test]
+    fn a_child_inside_the_namespace_is_not_its_init() {
+        // pid 73 in the container, 18073 on the host: seen twice, but not pid 1 inside.
+        assert!(!is_ns_init(&parse_nspid("NSpid:\t18073\t73\n")));
+    }
+
+    #[test]
+    fn nested_init_has_more_entries_than_the_container_init() {
+        let outer = parse_nspid("NSpid:\t18053\t1\n");
+        let nested = parse_nspid("NSpid:\t19000\t80\t1\n");
+        assert!(is_ns_init(&outer) && is_ns_init(&nested));
+        assert!(
+            outer.len() < nested.len(),
+            "the shallowest init is the container's"
+        );
+    }
+
+    #[test]
+    fn missing_or_garbled_nspid_is_not_an_init() {
+        assert!(!is_ns_init(&parse_nspid("Name:\tsh\n")));
+        assert!(!is_ns_init(&parse_nspid("NSpid:\n")));
     }
 }
