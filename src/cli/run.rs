@@ -1553,6 +1553,7 @@ fn run_foreground(
         started_at: super::now_iso8601(),
         exit_code: None,
         oom_killed: false,
+        finished_at_ns: None,
         command: command.clone(),
         stdout_log: None,
         stderr_log: None,
@@ -1622,6 +1623,7 @@ fn run_foreground(
     } else {
         state.status = ContainerStatus::Exited;
         state.exit_code = Some(code);
+        state.finished_at_ns = Some(super::now_epoch_ns());
         write_state(&state)?;
     }
 
@@ -1678,6 +1680,7 @@ fn run_interactive(
         started_at: super::now_iso8601(),
         exit_code: None,
         oom_killed: false,
+        finished_at_ns: None,
         command: command.clone(),
         stdout_log: None,
         stderr_log: None,
@@ -1713,6 +1716,7 @@ fn run_interactive(
     } else {
         state.status = ContainerStatus::Exited;
         state.exit_code = Some(code);
+        state.finished_at_ns = Some(super::now_epoch_ns());
         write_state(&state)?;
     }
 
@@ -1785,6 +1789,7 @@ fn run_detached(a: DetachedArgs) -> Result<(), Box<dyn std::error::Error>> {
         started_at: super::now_iso8601(),
         exit_code: None,
         oom_killed: false,
+        finished_at_ns: None,
         command: command.clone(),
         stdout_log: Some(stdout_log.to_string_lossy().into_owned()),
         stderr_log: Some(stderr_log.to_string_lossy().into_owned()),
@@ -2022,6 +2027,7 @@ fn run_detached(a: DetachedArgs) -> Result<(), Box<dyn std::error::Error>> {
 
             // Update final state.
             updated.status = ContainerStatus::Exited;
+            updated.finished_at_ns = Some(super::now_epoch_ns());
             updated.oom_killed = exit.oom_killed();
             // A container killed by a signal has no normal exit code. Report the
             // conventional 128+signal value (137 for the SIGKILL the OOM killer
