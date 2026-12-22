@@ -272,6 +272,13 @@ Design and upstream findings: `docs/SHIM_V2_CLIENT_DESIGN.md`. Not
 implemented: the containerd Sandbox API (not needed for Kata), an explicit
 `RuntimeDefault` seccomp profile for shim containers, and a generalised pelagos shim v2 *server*.
 
+## Stopping pods and containers (#671, #672, #673)
+
+- **Grace period.** `StopContainer` passes the kubelet's timeout to `pelagos stop -t <timeout>` (0 kills at once), and the stop signal goes to the container's own init (pid 1 of its pid namespace), so a workload's SIGTERM handler runs and a pod gets its full `terminationGracePeriodSeconds`. An init with **no** SIGTERM handler ignores the signal (kernel pid-namespace rule) and therefore waits out the whole grace before the kill, as under runc and containerd.
+- **Concurrent stops.** `StopPodSandbox` stops a pod's containers in parallel, so N containers cost one grace period, not N (validated on the cluster: six containers with 8 s handlers, pod gone in 10 s).
+- **Bounded external calls.** `systemctl stop/kill` (default 30 s), CNI plugins (60 s) and `pelagos stop` (grace + 30 s) are killed when they exceed their bound, with a warning in the log. `PELAGOS_CRI_CALL_TIMEOUT_SECS` overrides the bound. A normal pod stop makes **two** `systemctl stop` calls (container scope and pause service), so the worst case with a hung systemd is about 2 x the bound plus the normal stop time: 61.9 s at the 30 s default, 12.5 s with the bound set to 5 (measured on the cluster).
+- **Metrics.** `pelagos_cri_stop_step_duration_seconds{step=stop_containers|kill_pause|stop_unit|cni_del}` times each step of `StopPodSandbox`.
+
 ## Image volumes (KEP-4639, `volumes: - image:`) — #616
 
 A pod volume of type `image` reaches the CRI as a `Mount` with `image` set (and
