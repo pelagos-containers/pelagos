@@ -6809,3 +6809,13 @@ missing mount in `summary.txt` and keeps only the newest 5 bundles per sandbox. 
 pod within the hour, refuses a third without recording the refusal, keeps pods independent, and
 admits another once the oldest recycle ages out of the window.
 
+
+## pelagos-cri backend::stop_args_tests unit tests
+
+#672. No root, no rootfs. `stop_args` builds the `pelagos stop` argv for the native CRI path.
+`default_has_no_timeout_flag` asserts `None` (StopPodSandbox) adds no `-t`, so `pelagos stop`
+keeps its 10 s default. `kubelet_timeout_is_passed_through` asserts the kubelet's StopContainer
+timeout reaches `pelagos stop -t N`, including `0` (kill now). A failure would mean
+`terminationGracePeriodSeconds` is again capped at 10 s. The container's own stop signal needs
+no CRI change: it is already passed at create as `--stop-signal` and read by `pelagos stop`.
+Run with `cargo test -p pelagos-cri stop_args`.

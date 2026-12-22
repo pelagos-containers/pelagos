@@ -39,10 +39,10 @@ pub trait RuntimeBackend {
 
     /// Kill a container (`pelagos stop`, the single kill path, #459) without
     /// touching its supervisor unit. Best effort.
-    async fn kill_container(&self, pelagos_name: &str);
+    async fn kill_container(&self, pelagos_name: &str, grace_secs: Option<u64>);
 
     /// Stop a container and reap its supervisor scope. Best effort.
-    async fn stop_container(&self, pelagos_name: &str);
+    async fn stop_container(&self, pelagos_name: &str, grace_secs: Option<u64>);
 
     /// Remove a container's state and supervisor scope. Best effort.
     async fn remove_container(&self, pelagos_name: &str);
@@ -91,6 +91,18 @@ impl NativeBackend {
     }
 }
 
+/// Argv for `pelagos stop`. `grace_secs` is the kubelet's StopContainer
+/// timeout (0 = kill now); `None` keeps `pelagos stop`'s own default (#672).
+fn stop_args(pelagos_name: &str, grace_secs: Option<u64>) -> Vec<String> {
+    let mut args = vec!["stop".to_string()];
+    if let Some(t) = grace_secs {
+        args.push("-t".into());
+        args.push(t.to_string());
+    }
+    args.push(pelagos_name.to_string());
+    args
+}
+
 impl RuntimeBackend for NativeBackend {
     async fn start_container(
         &self,
@@ -108,12 +120,14 @@ impl RuntimeBackend for NativeBackend {
         run_pelagos(&program, &argv_ref).await
     }
 
-    async fn kill_container(&self, pelagos_name: &str) {
-        let _ = run_pelagos(&self.bin, &["stop", pelagos_name]).await;
+    async fn kill_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {
+        let args = stop_args(pelagos_name, grace_secs);
+        let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        let _ = run_pelagos(&self.bin, &argv).await;
     }
 
-    async fn stop_container(&self, pelagos_name: &str) {
-        self.kill_container(pelagos_name).await;
+    async fn stop_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {
+        self.kill_container(pelagos_name, grace_secs).await;
         // The watcher has exited, so the transient scope is now empty;
         // --collect reaps it, but stop it explicitly for determinism (#336).
         if scope::systemd_available() {
@@ -160,11 +174,11 @@ impl RuntimeBackend for Backend {
     ) -> std::io::Result<CmdOutput> {
         dispatch!(self, start_container(pelagos_name, args, envs))
     }
-    async fn kill_container(&self, pelagos_name: &str) {
-        dispatch!(self, kill_container(pelagos_name))
+    async fn kill_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {
+        dispatch!(self, kill_container(pelagos_name, grace_secs))
     }
-    async fn stop_container(&self, pelagos_name: &str) {
-        dispatch!(self, stop_container(pelagos_name))
+    async fn stop_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {
+        dispatch!(self, stop_container(pelagos_name, grace_secs))
     }
     async fn remove_container(&self, pelagos_name: &str) {
         dispatch!(self, remove_container(pelagos_name))
@@ -310,5 +324,21 @@ mod tests {
         // Wrapped command follows the `--` separator, intact and in order.
         let sep = argv.iter().position(|a| a == "--").expect("-- separator");
         assert_eq!(&argv[sep + 1..], ["/usr/bin/pelagos", "run", "--detach"]);
+    }
+}
+
+#[cfg(test)]
+mod stop_args_tests {
+    use super::stop_args;
+
+    #[test]
+    fn default_has_no_timeout_flag() {
+        assert_eq!(stop_args("c1", None), ["stop", "c1"]);
+    }
+
+    #[test]
+    fn kubelet_timeout_is_passed_through() {
+        assert_eq!(stop_args("c1", Some(60)), ["stop", "-t", "60", "c1"]);
+        assert_eq!(stop_args("c1", Some(0)), ["stop", "-t", "0", "c1"]);
     }
 }
