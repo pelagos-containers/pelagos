@@ -123,7 +123,10 @@ impl RuntimeBackend for NativeBackend {
     async fn kill_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {
         let args = stop_args(pelagos_name, grace_secs);
         let argv: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        let _ = run_pelagos(&self.bin, &argv).await;
+        // `pelagos stop` waits the grace, then up to ~5 s for the kill; allow slack on top.
+        let limit = std::time::Duration::from_secs(grace_secs.unwrap_or(10))
+            + crate::invoke::call_timeout(30);
+        let _ = crate::invoke::run_pelagos_bounded(&self.bin, &argv, limit).await;
     }
 
     async fn stop_container(&self, pelagos_name: &str, grace_secs: Option<u64>) {

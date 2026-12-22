@@ -45,6 +45,11 @@ impl<S> Layer<S> for MetricsLayer {
             "pelagos_cri_grpc_request_duration_seconds",
             "CRI gRPC request duration in seconds, labeled by method"
         );
+        metrics::describe_histogram!(
+            "pelagos_cri_stop_step_duration_seconds",
+            "Duration of each StopPodSandbox step (stop_containers, kill_pause, \
+             stop_unit, cni_del), labeled by step (#673)"
+        );
         metrics::describe_gauge!(
             "pelagos_cri_grpc_requests_in_flight",
             "CRI gRPC requests currently in flight, across all methods (early warning before full saturation)"

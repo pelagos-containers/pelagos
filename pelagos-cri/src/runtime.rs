@@ -1542,25 +1542,36 @@ impl RuntimeService for RuntimeSvc {
             }
             self.mark_shim_containers_exited(shim, &sandbox_id).await;
         }
-        for (pelagos_name, cstate) in &containers_to_stop {
-            if shim.is_some() {
-                break;
+        // Stop the pod's containers concurrently (#673): N containers that each
+        // take their full grace must cost one grace period, not N.
+        if shim.is_none() {
+            let step_started = std::time::Instant::now();
+            let mut stops = tokio::task::JoinSet::new();
+            for (pelagos_name, cstate) in &containers_to_stop {
+                if *cstate != MyContainerState::Running {
+                    continue;
+                }
+                let backend = backend.clone();
+                let pelagos_name = pelagos_name.clone();
+                let sandbox_id = sandbox_id.clone();
+                stops.spawn(async move {
+                    log::debug!(
+                        "StopPodSandbox {} step=stop-container {}",
+                        sandbox_id,
+                        pelagos_name
+                    );
+                    // `pelagos stop` is the single kill path (#459): cgroup kill is
+                    // primary, SIGKILL fallback, zombie-proof liveness wait.
+                    backend.kill_container(&pelagos_name, None).await;
+                    log::debug!(
+                        "StopPodSandbox {} step=stop-container {} DONE",
+                        sandbox_id,
+                        pelagos_name
+                    );
+                });
             }
-            if *cstate == MyContainerState::Running {
-                log::debug!(
-                    "StopPodSandbox {} step=stop-container {}",
-                    sandbox_id,
-                    pelagos_name
-                );
-                // `pelagos stop` is the single kill path (#459): cgroup kill is
-                // primary, SIGKILL fallback, zombie-proof liveness wait.
-                backend.kill_container(pelagos_name, None).await;
-                log::debug!(
-                    "StopPodSandbox {} step=stop-container {} DONE",
-                    sandbox_id,
-                    pelagos_name
-                );
-            }
+            while stops.join_next().await.is_some() {}
+            crate::invoke::record_step("stop_containers", step_started);
         }
 
         // Mark NotReady *before* any teardown step runs (pause kill / CNI DEL /
@@ -1610,6 +1621,7 @@ impl RuntimeService for RuntimeSvc {
                     unsafe {
                         libc::kill(sb.pause_pid, libc::SIGTERM);
                     }
+                    let pause_started = std::time::Instant::now();
                     pause_drained = false;
                     // Bounded drain (~5s): poll until the pause is gone (ESRCH).
                     for _ in 0..100 {
@@ -1619,6 +1631,7 @@ impl RuntimeService for RuntimeSvc {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
+                    crate::invoke::record_step("kill_pause", pause_started);
                     log::debug!(
                         "StopPodSandbox {} step=kill-pause DONE drained={}",
                         sandbox_id,
@@ -1631,7 +1644,9 @@ impl RuntimeService for RuntimeSvc {
                 if scope::systemd_available() {
                     if pause_drained {
                         log::debug!("StopPodSandbox {} step=stop_unit", sandbox_id);
+                        let unit_started = std::time::Instant::now();
                         scope::stop_unit(&scope::sandbox_unit(&sandbox_id)).await;
+                        crate::invoke::record_step("stop_unit", unit_started);
                         log::debug!("StopPodSandbox {} step=stop_unit DONE", sandbox_id);
                     } else {
                         log::warn!(
@@ -1643,7 +1658,9 @@ impl RuntimeService for RuntimeSvc {
                         );
                     }
                 }
+                let cni_started = std::time::Instant::now();
                 podnet::teardown_pod_network(&sandbox_id, sb).await;
+                crate::invoke::record_step("cni_del", cni_started);
                 state::remove_pelagos_sandbox_state(&sandbox_id);
             } else {
                 // ── Pelagos native teardown ────────────────────────────────────

@@ -193,19 +193,27 @@ pub async fn service_main_pid(unit: &str) -> Option<i32> {
 /// SIGTERM and then waits out `TimeoutStopSec` (90 s) for a process that does
 /// not exit, which is what a shim whose VM is gone does (#641).
 pub async fn kill_unit(unit: &str) {
-    let _ = tokio::process::Command::new("systemctl")
-        .args(["kill", "--signal=SIGKILL", unit])
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.args(["kill", "--signal=SIGKILL", unit]);
+    let _ = crate::invoke::output_bounded(
+        cmd,
+        crate::invoke::call_timeout(30),
+        &format!("systemctl kill {unit}"),
+    )
+    .await;
 }
 
 /// Best-effort stop of a transient unit (scope or service). Errors are ignored:
 /// scopes auto-collect when empty, and a missing unit is already gone.
 pub async fn stop_unit(unit: &str) {
-    let _ = tokio::process::Command::new("systemctl")
-        .args(["stop", unit])
-        .output()
-        .await;
+    let mut cmd = tokio::process::Command::new("systemctl");
+    cmd.args(["stop", unit]);
+    let _ = crate::invoke::output_bounded(
+        cmd,
+        crate::invoke::call_timeout(30),
+        &format!("systemctl stop {unit}"),
+    )
+    .await;
 }
 
 #[cfg(test)]

@@ -6819,3 +6819,12 @@ timeout reaches `pelagos stop -t N`, including `0` (kill now). A failure would m
 `terminationGracePeriodSeconds` is again capped at 10 s. The container's own stop signal needs
 no CRI change: it is already passed at create as `--stop-signal` and read by `pelagos stop`.
 Run with `cargo test -p pelagos-cri stop_args`.
+
+## pelagos-cri invoke::tests unit tests
+
+#673. No root, no rootfs. `bounded_command_is_killed_at_limit` runs `sleep 30` through
+`output_bounded` with a 200 ms limit and asserts it returns `None` in under 5 s: a hung
+`systemctl`/`pelagos stop` must not block a sandbox stop forever. `bounded_command_returns_output_within_limit`
+asserts a fast command's output comes back unchanged (the bound must not eat results).
+`call_timeout_uses_default_without_env` asserts the default applies when
+`PELAGOS_CRI_CALL_TIMEOUT_SECS` is unset. Run with `cargo test -p pelagos-cri invoke::`.
