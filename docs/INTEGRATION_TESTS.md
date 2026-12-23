@@ -6889,3 +6889,17 @@ not overwrite the status the watcher recorded.
 `force_killed_container_without_a_record_gets_137` and `recorded_exit_status_is_never_overwritten` assert
 `finalize_stopped_state` fills only gaps. Run with `cargo test --bin pelagos cli::stop` and
 `cargo test -p pelagos-cri exited_without`.
+
+## pelagos-cri shimrt ledger tests (shm_ledger_*, shm_guard_promise_*, kata_sandbox_promise_*)
+
+#664. No root. `shm_ledger_admits_within_cap_and_refuses_beyond`: promises up to the allowance are admitted, the
+next is refused with the #664 message naming `--shim-shm-overcommit`, and a refusal records nothing.
+`shm_ledger_release_frees_room_and_reserve_is_idempotent`: re-reserving the same id is not double counted,
+release frees room. `shm_ledger_overcommit_factor_scales_the_allowance`: factor 1.0 refuses what 2.0 admits.
+`shm_ledger_adopt_counts_without_checking`: a re-adopted sandbox after a CRI restart counts against new ones.
+`shm_guard_promise_is_the_limit_or_the_default_without_margin`: promise = pod limit or the 640 MiB default, no
+margin. `kata_sandbox_promise_is_recorded_refuses_overshoot_and_is_released_on_stop` drives a real
+`ShimRuntime` with a fake kata-named shim and a 5 MiB allowance: the first sandbox's promise is recorded and
+written to `shm-promise` in its bundle, a second that would overshoot is refused with nothing left behind, and
+stopping the first lets the second in. A failure means the node can again admit more Kata guest memory than
+`/dev/shm` holds, or leaks promises and refuses pods that fit. Run with `cargo test -p pelagos-cri shimrt::tests`.
