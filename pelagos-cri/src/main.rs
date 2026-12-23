@@ -60,6 +60,11 @@ struct Args {
     /// whose file-backed guest RAM would not fit (#659).
     #[clap(long)]
     no_shim_shm_guard: bool,
+    /// Total guest memory the node may promise to live Kata sandboxes, as a
+    /// multiple of the `/dev/shm` size (#664). 1.0 is strict; raise it for
+    /// density at the risk of filling `/dev/shm`.
+    #[clap(long, default_value_t = 1.0)]
+    shim_shm_overcommit: f64,
 }
 
 /// Parse `NAME=BINARY` pairs; rejects empty or reserved names.
@@ -231,6 +236,8 @@ async fn async_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         cfg.sandbox_image = Some(args.shim_sandbox_image.clone()).filter(|s| !s.is_empty());
         if args.no_shim_shm_guard {
             cfg.shm_guard = None;
+        } else if let Some(g) = cfg.shm_guard.as_mut() {
+            g.overcommit_factor = args.shim_shm_overcommit;
         }
         let rt = shimrt::ShimRuntime::start(cfg).await?;
         log::info!("shim runtime handlers enabled: {names:?}");

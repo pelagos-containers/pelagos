@@ -93,6 +93,10 @@ pub struct ShmGuard {
     pub default_guest_bytes: u64,
     /// Headroom kept free on top of the guest RAM.
     pub margin_bytes: u64,
+    /// Total guest memory the node may promise to live Kata sandboxes, as a
+    /// multiple of the shm mount's size. 1.0 is strict; above 1.0 trades safety
+    /// for density (#664).
+    pub overcommit_factor: f64,
 }
 
 impl Default for ShmGuard {
@@ -101,11 +105,33 @@ impl Default for ShmGuard {
             path: "/dev/shm".into(),
             default_guest_bytes: 640 << 20,
             margin_bytes: 256 << 20,
+            overcommit_factor: 1.0,
         }
     }
 }
 
 impl ShmGuard {
+    /// Guest memory this sandbox is *promised*, recorded in the [`ShmLedger`]:
+    /// its pod memory limit, or the default estimate when it has none (#664).
+    pub fn promised(&self, memory_limit: i64) -> u64 {
+        if memory_limit > 0 {
+            memory_limit as u64
+        } else {
+            self.default_guest_bytes
+        }
+    }
+
+    /// Total size of the shm mount in bytes.
+    pub fn total_bytes(&self) -> std::io::Result<u64> {
+        let c = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((st.f_blocks as u64).saturating_mul(st.f_frsize as u64))
+    }
+
     /// Bytes this sandbox needs free in the shm mount.
     pub fn required(&self, memory_limit: i64) -> u64 {
         let guest = if memory_limit > 0 {
@@ -142,6 +168,70 @@ impl ShmGuard {
         Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
     }
 }
+
+/// Guest memory promised to each live Kata sandbox (#664). A free-space check
+/// alone admits every VM while it is still small and the node fills later; the
+/// ledger counts what was promised, so admission accounts for growth.
+#[derive(Debug, Default)]
+pub struct ShmLedger {
+    promised: HashMap<String, u64>,
+}
+
+impl ShmLedger {
+    /// Sum of all promises.
+    pub fn total(&self) -> u64 {
+        self.promised
+            .values()
+            .fold(0u64, |a, b| a.saturating_add(*b))
+    }
+
+    /// Record `promise` for sandbox `id` if the total stays within
+    /// `factor * cap`. Idempotent per id. Check and insert happen in one call so
+    /// concurrent starts cannot both pass.
+    pub fn try_reserve(
+        &mut self,
+        id: &str,
+        promise: u64,
+        cap: u64,
+        factor: f64,
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        if self.promised.contains_key(id) {
+            return Ok(());
+        }
+        let allowed = (cap as f64 * factor) as u64;
+        let total = self.total();
+        if total.saturating_add(promise) > allowed {
+            return Err(format!(
+                "{}: Kata sandboxes already hold promises of {} MiB of the {} MiB allowed \
+                 ({} MiB x overcommit {}); this sandbox needs {} MiB. Stop pods, enlarge the \
+                 mount, or raise --shim-shm-overcommit (#664)",
+                path.display(),
+                total >> 20,
+                allowed >> 20,
+                cap >> 20,
+                factor,
+                promise >> 20
+            ));
+        }
+        self.promised.insert(id.to_string(), promise);
+        Ok(())
+    }
+
+    /// Record a promise without checking (re-adopting a sandbox that is
+    /// already running after a CRI restart).
+    pub fn adopt(&mut self, id: &str, promise: u64) {
+        self.promised.insert(id.to_string(), promise);
+    }
+
+    /// Drop a sandbox's promise; returns it if there was one.
+    pub fn release(&mut self, id: &str) -> Option<u64> {
+        self.promised.remove(id)
+    }
+}
+
+/// File in a sandbox's bundle recording its ledger promise in bytes (#664).
+const SHM_PROMISE_FILE: &str = "shm-promise";
 
 /// Default pause image for shim-backed pods (`--shim-sandbox-image`).
 pub const DEFAULT_SANDBOX_IMAGE: &str = "registry.k8s.io/pause:3.10";
@@ -269,6 +359,21 @@ pub struct ShimRuntime {
     pull_lock: tokio::sync::Mutex<()>,
     /// Caps sandbox recycling per pod (#660).
     recycles: Mutex<diag::RecycleLimiter>,
+    /// Guest memory promised to live Kata sandboxes (#664).
+    shm_ledger: Mutex<ShmLedger>,
+}
+
+/// Releases a sandbox's shm promise when dropped, so every exit path of
+/// `stop_sandbox` frees it (#664).
+struct ShmRelease<'a> {
+    rt: &'a ShimRuntime,
+    id: &'a str,
+}
+
+impl Drop for ShmRelease<'_> {
+    fn drop(&mut self) {
+        self.rt.release_shm(self.id);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -289,6 +394,7 @@ impl ShimRuntime {
             tasks: Mutex::new(HashMap::new()),
             pull_lock: tokio::sync::Mutex::new(()),
             recycles: Mutex::new(diag::RecycleLimiter::default()),
+            shm_ledger: Mutex::new(ShmLedger::default()),
         })
     }
 
@@ -371,6 +477,90 @@ impl ShimRuntime {
     /// Bootstrap the pod's shim and run the sandbox (pause) task in it. The
     /// pod netns (CNI applied) must already exist.
     pub async fn start_sandbox(
+        &self,
+        handler: &str,
+        sb: &CriSandbox,
+        netns_path: &str,
+        hostname: Option<&str>,
+        resources: Option<SandboxResources>,
+    ) -> Result<(), ShimError> {
+        let limit = resources.as_ref().map_or(0, |r| r.memory_limit);
+        let reserved = self.reserve_shm(handler, &sb.id, limit)?;
+        let result = self
+            .start_sandbox_inner(handler, sb, netns_path, hostname, resources)
+            .await;
+        match (&result, reserved) {
+            (Err(_), Some(_)) => self.release_shm(&sb.id),
+            (Ok(()), Some(promise)) => self.persist_shm_promise(&sb.id, promise),
+            _ => {}
+        }
+        result
+    }
+
+    /// Reserve this Kata sandbox's guest memory in the ledger (#664). `Ok(None)`
+    /// when no guard applies (disabled, not Kata, unknown handler).
+    fn reserve_shm(
+        &self,
+        handler: &str,
+        id: &str,
+        memory_limit: i64,
+    ) -> Result<Option<u64>, ShimError> {
+        let Some(g) = self.cfg.shm_guard.as_ref() else {
+            return Ok(None);
+        };
+        if !self
+            .cfg
+            .handlers
+            .get(handler)
+            .is_some_and(|b| b.contains("kata"))
+        {
+            return Ok(None);
+        }
+        let cap = match g.total_bytes() {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(
+                    "shm ledger: cannot stat {}: {e}; not enforcing",
+                    g.path.display()
+                );
+                return Ok(None);
+            }
+        };
+        let promise = g.promised(memory_limit);
+        let mut ledger = lock(&self.shm_ledger);
+        match ledger.try_reserve(id, promise, cap, g.overcommit_factor, &g.path) {
+            Ok(()) => {
+                metrics::gauge!("pelagos_cri_shm_promised_bytes").set(ledger.total() as f64);
+                Ok(Some(promise))
+            }
+            Err(msg) => {
+                metrics::counter!("pelagos_cri_shm_admission_refusals_total").increment(1);
+                log::error!("refusing Kata sandbox {id}: {msg}");
+                Err(ShimError::Spec(msg))
+            }
+        }
+    }
+
+    fn release_shm(&self, id: &str) {
+        let mut ledger = lock(&self.shm_ledger);
+        if ledger.release(id).is_some() {
+            metrics::gauge!("pelagos_cri_shm_promised_bytes").set(ledger.total() as f64);
+        }
+    }
+
+    /// Keep the promise next to the bundle so a restarted CRI can rebuild the
+    /// ledger with the real figure.
+    fn persist_shm_promise(&self, id: &str, promise: u64) {
+        if let Ok(sb) = self.sandbox(id) {
+            if let Err(e) =
+                std::fs::write(sb.bundle.dir().join(SHM_PROMISE_FILE), promise.to_string())
+            {
+                log::warn!("shm ledger: cannot persist promise for {id}: {e}");
+            }
+        }
+    }
+
+    async fn start_sandbox_inner(
         &self,
         handler: &str,
         sb: &CriSandbox,
@@ -468,6 +658,8 @@ impl ShimRuntime {
     /// VM is gone (`podnet::teardown_after_shim_stop`).
     pub async fn stop_sandbox(&self, id: &str) {
         let Ok(sb) = self.sandbox(id) else { return };
+        // The VM is going away: its shm promise is no longer needed (#664).
+        let _release = ShmRelease { rt: self, id };
         sb.stopping
             .store(true, std::sync::atomic::Ordering::Release);
         if sb.is_lost() {
@@ -500,6 +692,7 @@ impl ShimRuntime {
     /// be a no-op. By the time the kubelet removes the sandbox the tasks are
     /// gone and this one lets the shim exit (#625).
     pub async fn remove_sandbox(&self, id: &str) {
+        self.release_shm(id);
         let removed = lock(&self.sandboxes).remove(id);
         if let Some(sb) = removed {
             sb.stopping
@@ -581,6 +774,20 @@ impl ShimRuntime {
             .ok()
             .flatten()
             .map(|layers| rootfs::reattach_rootfs(&self.cfg.store, &sb.id, layers));
+        if let Some(g) = self
+            .cfg
+            .shm_guard
+            .as_ref()
+            .filter(|_| rec.binary.contains("kata"))
+        {
+            let promise = std::fs::read_to_string(bundle.dir().join(SHM_PROMISE_FILE))
+                .ok()
+                .and_then(|t| t.trim().parse::<u64>().ok())
+                .unwrap_or(g.default_guest_bytes);
+            let mut ledger = lock(&self.shm_ledger);
+            ledger.adopt(&sb.id, promise);
+            metrics::gauge!("pelagos_cri_shm_promised_bytes").set(ledger.total() as f64);
+        }
         let shim = Arc::new(SandboxShim::new(client, rec.binary, bundle, plan));
         lock(&self.sandboxes).insert(sb.id.clone(), shim.clone());
         self.spawn_sandbox_watch(&sb.id, shim);

@@ -1235,6 +1235,7 @@ fn shm_guard_requires_guest_ram_plus_margin() {
         path: "/dev/shm".into(),
         default_guest_bytes: 600 << 20,
         margin_bytes: 100 << 20,
+        overcommit_factor: 1.0,
     };
     // No pod limit: the default guest size applies.
     assert_eq!(g.required(0), 700 << 20);
@@ -1274,6 +1275,7 @@ async fn kata_sandbox_refused_when_shm_too_small_but_other_handlers_not() {
         path: std::env::temp_dir(),
         default_guest_bytes: u64::MAX / 2,
         margin_bytes: 0,
+        overcommit_factor: 1.0,
     });
     let rt = ShimRuntime::start(cfg).await.unwrap();
     let sb = sandbox("shmsb1");
@@ -1281,10 +1283,173 @@ async fn kata_sandbox_refused_when_shm_too_small_but_other_handlers_not() {
         .start_sandbox("kata", &sb, "/run/netns/x", None, None)
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("#659"), "{err}");
+    assert!(
+        err.to_string().contains("#659") || err.to_string().contains("#664"),
+        "{err}"
+    );
     assert!(rt.sandbox("shmsb1").is_err(), "refused sandbox left state");
     // Non-kata handler passes the guard and starts.
     rt.start_sandbox("fake", &sandbox("shmsb2"), "/run/netns/x", None, None)
         .await
         .unwrap();
+}
+
+// ── /dev/shm reservation ledger (#664) ───────────────────────────────────
+
+#[test]
+fn shm_ledger_admits_within_cap_and_refuses_beyond() {
+    let mut l = ShmLedger::default();
+    let p = std::path::Path::new("/dev/shm");
+    let cap = 1000 << 20;
+    l.try_reserve("a", 400 << 20, cap, 1.0, p).unwrap();
+    l.try_reserve("b", 600 << 20, cap, 1.0, p).unwrap();
+    assert_eq!(l.total(), 1000 << 20);
+    let err = l.try_reserve("c", 1 << 20, cap, 1.0, p).unwrap_err();
+    assert!(
+        err.contains("#664") && err.contains("shim-shm-overcommit"),
+        "{err}"
+    );
+    assert_eq!(l.total(), 1000 << 20, "a refusal must not record a promise");
+}
+
+#[test]
+fn shm_ledger_release_frees_room_and_reserve_is_idempotent() {
+    let mut l = ShmLedger::default();
+    let p = std::path::Path::new("/dev/shm");
+    l.try_reserve("a", 600 << 20, 1000 << 20, 1.0, p).unwrap();
+    // Same id again: not double counted.
+    l.try_reserve("a", 600 << 20, 1000 << 20, 1.0, p).unwrap();
+    assert_eq!(l.total(), 600 << 20);
+    assert!(l.try_reserve("b", 600 << 20, 1000 << 20, 1.0, p).is_err());
+    assert_eq!(l.release("a"), Some(600 << 20));
+    assert_eq!(l.release("a"), None);
+    l.try_reserve("b", 600 << 20, 1000 << 20, 1.0, p).unwrap();
+}
+
+#[test]
+fn shm_ledger_overcommit_factor_scales_the_allowance() {
+    let p = std::path::Path::new("/dev/shm");
+    let mut strict = ShmLedger::default();
+    strict
+        .try_reserve("a", 900 << 20, 1000 << 20, 1.0, p)
+        .unwrap();
+    assert!(strict
+        .try_reserve("b", 900 << 20, 1000 << 20, 1.0, p)
+        .is_err());
+    let mut loose = ShmLedger::default();
+    loose
+        .try_reserve("a", 900 << 20, 1000 << 20, 2.0, p)
+        .unwrap();
+    loose
+        .try_reserve("b", 900 << 20, 1000 << 20, 2.0, p)
+        .unwrap();
+    assert!(loose
+        .try_reserve("c", 900 << 20, 1000 << 20, 2.0, p)
+        .is_err());
+}
+
+#[test]
+fn shm_ledger_adopt_counts_without_checking() {
+    let mut l = ShmLedger::default();
+    l.adopt("a", 5000 << 20);
+    assert_eq!(l.total(), 5000 << 20);
+    // The adopted promise now crowds out new sandboxes.
+    assert!(l
+        .try_reserve(
+            "b",
+            1 << 20,
+            1000 << 20,
+            1.0,
+            std::path::Path::new("/dev/shm")
+        )
+        .is_err());
+}
+
+#[test]
+fn shm_guard_promise_is_the_limit_or_the_default_without_margin() {
+    let g = ShmGuard {
+        default_guest_bytes: 640 << 20,
+        margin_bytes: 256 << 20,
+        ..ShmGuard::default()
+    };
+    assert_eq!(g.promised(0), 640 << 20);
+    assert_eq!(g.promised(-1), 640 << 20);
+    assert_eq!(g.promised(2 << 30), 2 << 30);
+    assert!(g.total_bytes().unwrap() > 0);
+}
+
+/// End to end through the runtime: a Kata sandbox is promised memory at start,
+/// the promise is persisted next to its bundle, it blocks a second sandbox that
+/// would overshoot, and stopping the first frees the room.
+#[tokio::test]
+async fn kata_sandbox_promise_is_recorded_refuses_overshoot_and_is_released_on_stop() {
+    let f = fixture().await;
+    let kata_bin = f.tmp.path().join("containerd-shim-kata-v2");
+    std::os::unix::fs::symlink(&f.cfg.handlers["fake"], &kata_bin).unwrap();
+    let mut cfg = f.cfg.clone();
+    cfg.handlers
+        .insert("kata".into(), kata_bin.to_string_lossy().into_owned());
+    cfg.root = f.tmp.path().join("rt3");
+    let mut guard = ShmGuard {
+        path: std::env::temp_dir(),
+        default_guest_bytes: 1 << 20,
+        margin_bytes: 0,
+        overcommit_factor: 1.0,
+    };
+    // Allow exactly 5 MiB of promises, whatever the mount's real size is.
+    let cap = guard.total_bytes().unwrap();
+    guard.overcommit_factor = (5u64 << 20) as f64 / cap as f64;
+    cfg.shm_guard = Some(guard);
+    let rt = ShimRuntime::start(cfg).await.unwrap();
+
+    let res = |limit: i64| {
+        Some(SandboxResources {
+            memory_limit: limit,
+            ..Default::default()
+        })
+    };
+    let big = 4i64 << 20;
+    rt.start_sandbox("kata", &sandbox("ledsb1"), "/run/netns/x", None, res(big))
+        .await
+        .unwrap();
+    assert_eq!(lock(&rt.shm_ledger).total(), big as u64);
+    let promise_file = rt
+        .sandbox("ledsb1")
+        .unwrap()
+        .bundle
+        .dir()
+        .join(SHM_PROMISE_FILE);
+    assert_eq!(
+        std::fs::read_to_string(promise_file).unwrap(),
+        big.to_string()
+    );
+
+    // A second one that would overshoot the 5 MiB allowance is refused and records nothing.
+    let err = rt
+        .start_sandbox(
+            "kata",
+            &sandbox("ledsb2"),
+            "/run/netns/x",
+            None,
+            res(2 << 20),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("#664"), "{err}");
+    assert_eq!(lock(&rt.shm_ledger).total(), big as u64);
+    assert!(rt.sandbox("ledsb2").is_err());
+
+    // Stopping the first frees the room, and the second now fits.
+    rt.stop_sandbox("ledsb1").await;
+    assert_eq!(lock(&rt.shm_ledger).total(), 0);
+    rt.start_sandbox(
+        "kata",
+        &sandbox("ledsb2"),
+        "/run/netns/x",
+        None,
+        res(2 << 20),
+    )
+    .await
+    .unwrap();
+    assert_eq!(lock(&rt.shm_ledger).total(), 2 << 20);
 }
