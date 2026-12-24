@@ -2000,6 +2000,76 @@ mod filesystem {
     }
 
     #[test]
+    fn test_bind_mount_preexisting_submount_visible_all_propagations() {
+        // #695: a submount that already exists under a hostPath when the
+        // container starts must be visible inside the container for every
+        // propagation mode. With rshared/rslave the old root's mounts were still in
+        // the copied submount's peer group when pivot_root detached it, so the
+        // unmount propagated and the submount vanished (KubeVirt's virt-handler
+        // then could not see its container-disk binds after a restart).
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::ptr;
+        if !is_root() {
+            eprintln!("Skipping test_bind_mount_preexisting_submount_visible_all_propagations: requires root");
+            return;
+        }
+        let Some(rootfs) = get_test_rootfs() else {
+            eprintln!(
+                "Skipping test_bind_mount_preexisting_submount_visible_all_propagations: no rootfs"
+            );
+            return;
+        };
+
+        let src = tempfile::tempdir().expect("tempdir");
+        let src_path = src.path().to_path_buf();
+        let sub = src_path.join("sub");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+        let sub_c = CString::new(sub.as_os_str().as_bytes()).unwrap();
+        let tmpfs_c = CString::new("tmpfs").unwrap();
+        let rc = unsafe {
+            libc::mount(
+                tmpfs_c.as_ptr(),
+                sub_c.as_ptr(),
+                tmpfs_c.as_ptr(),
+                0,
+                ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "mount tmpfs on source submount");
+        std::fs::write(sub.join("marker"), b"x").expect("write marker");
+
+        for (label, prop) in [
+            ("private", MountPropagation::Private),
+            ("rslave", MountPropagation::HostToContainer),
+            ("rshared", MountPropagation::Bidirectional),
+        ] {
+            let out = Command::new("/bin/ash")
+                .args(["-c", "ls /mnt/sub/marker"])
+                .with_namespaces(Namespace::MOUNT | Namespace::UTS)
+                .with_chroot(&rootfs)
+                .env("PATH", ALPINE_PATH)
+                .with_bind_mount_propagated(&src_path, "/mnt", false, false, prop)
+                .stdin(Stdio::Null)
+                .stdout(Stdio::Piped)
+                .stderr(Stdio::Piped)
+                .spawn()
+                .expect("spawn")
+                .wait_with_output()
+                .expect("wait");
+            let stdout = String::from_utf8_lossy(&out.1).to_string();
+            assert!(
+                stdout.contains("/mnt/sub/marker"),
+                "{label}: pre-existing submount must be visible, got stdout={stdout:?} stderr={:?}",
+                String::from_utf8_lossy(&out.2)
+            );
+        }
+        // The host's submount must be untouched by the container's old-root detach.
+        assert!(sub.join("marker").exists(), "host submount must survive");
+        unsafe { libc::umount2(sub_c.as_ptr(), libc::MNT_DETACH) };
+    }
+
+    #[test]
     fn test_bind_mount_propagation_host_to_container() {
         // #341: an `rslave` (HOST_TO_CONTAINER) bind propagates mounts created on
         // the host under the source INTO the container after it has started. We

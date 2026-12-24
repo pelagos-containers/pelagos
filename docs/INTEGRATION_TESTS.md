@@ -406,6 +406,11 @@ container — i.e. the root was recursively privatized (severing the peer group)
 per-mount `MS_SLAVE` wasn't applied. Container→host (bidirectional/`rshared`) is a
 separate, deferred follow-up.
 
+### `test_bind_mount_preexisting_submount_visible_all_propagations`
+**Requires:** root, rootfs
+
+Regression test for #695. A tmpfs (with a marker file) is mounted under the bind source on the host BEFORE the container starts; the container is then run three times with the bind in `Private`, `HostToContainer` (rslave) and `Bidirectional` (rshared) mode. Asserts that `/mnt/sub/marker` is readable in every mode and that the host marker is untouched afterwards. Failure means `pivot_root`'s old-root detach is propagating an unmount to the copied submounts under the container's bind, so pre-existing submounts (e.g. kubelet hostPath volumes) appear empty.
+
 ### `test_cli_volume_flag_ro`
 **Requires:** root, rootfs
 
