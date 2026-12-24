@@ -1862,6 +1862,13 @@ impl RuntimeService for RuntimeSvc {
             });
         }
 
+        // Release the reaped sandboxes' pause unit / netns / CNI endpoint in the
+        // background, off the lock and off the response path (#692).
+        if !reaped.is_empty() {
+            let state = self.state.clone();
+            tokio::spawn(async move { state.drain_pending_teardowns().await });
+        }
+
         let items: Vec<PodSandbox> = st
             .sandboxes
             .values()

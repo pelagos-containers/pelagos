@@ -352,3 +352,13 @@ filesystems) of the binary current at sandbox creation. A rollout produces a new
 and so a new name; the old name stays on disk while any process runs it and is removed
 by a best-effort sweep once none does. Sandboxes created before this change still run
 the shared path until they are recreated once.
+
+## Reaped sandboxes release their resources (#692)
+
+When `ListPodSandbox` or the periodic reconciler reaps a sandbox whose pause "went away"
+(a restart by `needrestart`/`systemctl restart` gives the unit a new PID, so the recorded
+PID is gone), the sandbox record is removed, and then the pause unit (if running again),
+the CNI/Cilium endpoint and the `pcri-<id>` network namespace are released in the same
+order as `StopPodSandbox`: SIGTERM the pause and wait for it to exit, `systemctl stop` the
+unit, CNI DEL, delete the netns. The release runs off the state lock and off the RPC
+response path. Orphans created by earlier versions are not swept automatically.

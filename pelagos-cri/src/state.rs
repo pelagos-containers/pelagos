@@ -427,6 +427,10 @@ pub struct StateInner {
     pub sandboxes: HashMap<String, CriSandbox>,
     pub containers: HashMap<String, CriContainer>,
     pub pelagos_bin: String,
+    /// Sandboxes `reap_stale_sandboxes` removed whose pause unit, network
+    /// namespace and CNI endpoint still need releasing (#692). Drained by
+    /// `AppState::drain_pending_teardowns`.
+    pub pending_teardown: Vec<CriSandbox>,
 }
 
 impl StateInner {
@@ -437,6 +441,7 @@ impl StateInner {
             sandboxes,
             containers,
             pelagos_bin: String::new(),
+            pending_teardown: Vec::new(),
         }
     }
 
@@ -488,7 +493,12 @@ impl StateInner {
                 self.containers.remove(&cid);
                 remove_container_file(&cid);
             }
-            self.sandboxes.remove(sid);
+            if let Some(sb) = self.sandboxes.remove(sid) {
+                // Its pause unit may be running again (restarted by systemd or
+                // needrestart), and its netns / CNI endpoint are still held:
+                // queue the release instead of leaking them (#692).
+                self.pending_teardown.push(sb);
+            }
             remove_sandbox_file(sid);
             remove_pelagos_sandbox_state(sid);
         }
@@ -716,6 +726,25 @@ impl AppState {
         }
         for sid in &reaped {
             log::info!("reconcile: removed stale sandbox {sid} (pause process gone)");
+        }
+        self.drain_pending_teardowns().await;
+    }
+
+    /// Release what reaped sandboxes still hold: a running pause unit, the
+    /// network namespace and the CNI/Cilium endpoint (#692). Runs outside the
+    /// state lock. Sandboxes without a netns (native or shim) have nothing to
+    /// release here.
+    pub async fn drain_pending_teardowns(&self) {
+        let pending = std::mem::take(&mut self.inner.lock().await.pending_teardown);
+        for sb in pending {
+            if sb.netns.is_empty() {
+                continue;
+            }
+            log::info!(
+                "reap: releasing pause unit and network of reaped sandbox {}",
+                sb.id
+            );
+            crate::podnet::teardown_reaped_sandbox(&sb.id, &sb).await;
         }
     }
 
@@ -1201,6 +1230,7 @@ mod tests {
             ]),
             containers: HashMap::new(),
             pelagos_bin: String::new(),
+            pending_teardown: Vec::new(),
         };
 
         let (reaped, _to_kill) = inner.reap_stale_sandboxes(|pid| pid == 1001);
@@ -1232,6 +1262,7 @@ mod tests {
             .map(|c| (c.id.clone(), c))
             .collect(),
             pelagos_bin: String::new(),
+            pending_teardown: Vec::new(),
         };
 
         // pid 1001 (alive) is live; 1002 (dead) is gone.
@@ -1241,6 +1272,16 @@ mod tests {
             reaped,
             vec!["dead".to_string()],
             "only the dead sandbox reaped"
+        );
+        // The reaped sandbox is queued for release of its pause unit, netns and
+        // CNI endpoint, not just forgotten (#692); the live one is not.
+        assert_eq!(
+            inner
+                .pending_teardown
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["dead"]
         );
         // Both containers of the dead sandbox were Running → both should be
         // returned as names to kill (#474).
@@ -1292,6 +1333,7 @@ mod tests {
             .map(|c| (c.id.clone(), c))
             .collect(),
             pelagos_bin: String::new(),
+            pending_teardown: Vec::new(),
         };
 
         let (_reaped, to_kill) = inner.reap_stale_sandboxes(|_pid| false);
