@@ -192,7 +192,12 @@ fn private_pause_path(dir: &std::path::Path, ino: u64, len: u64) -> std::path::P
 pub fn private_pause_binary_in(dir: &std::path::Path, bin: &str) -> String {
     use std::os::unix::fs::MetadataExt as _;
     let go = || -> std::io::Result<std::path::PathBuf> {
-        let md = std::fs::metadata(bin)?;
+        // `bin` is usually a symlink (/usr/local/bin/pelagos -> /usr/bin/pelagos
+        // on package installs). link(2) on a symlink path links the symlink
+        // itself, which would leave the pause exec'ing the replaceable target, so
+        // resolve to the regular file first.
+        let real = std::fs::canonicalize(bin)?;
+        let md = std::fs::metadata(&real)?;
         let dst = private_pause_path(dir, md.ino(), md.len());
         if dst.exists() {
             return Ok(dst);
@@ -200,9 +205,9 @@ pub fn private_pause_binary_in(dir: &std::path::Path, bin: &str) -> String {
         std::fs::create_dir_all(dir)?;
         // Hard link keeps the inode (and costs no space) when on one filesystem;
         // otherwise copy via a temp name so a half-written file is never run.
-        if std::fs::hard_link(bin, &dst).is_err() {
+        if std::fs::hard_link(&real, &dst).is_err() {
             let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), md.ino()));
-            std::fs::copy(bin, &tmp)?;
+            std::fs::copy(&real, &tmp)?;
             std::fs::rename(&tmp, &dst)?;
         }
         Ok(dst)
@@ -311,6 +316,28 @@ mod tests {
             "old pause keeps its binary"
         );
         assert_eq!(std::fs::read(&p2).unwrap(), b"version-2");
+    }
+
+    #[test]
+    fn private_pause_binary_resolves_a_symlinked_source() {
+        use std::os::unix::fs::MetadataExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("usr-bin-pelagos");
+        std::fs::write(&real, b"v1").unwrap();
+        let link = d.path().join("local-bin-pelagos");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dir = d.path().join("pause-bin");
+        let p = private_pause_binary_in(&dir, link.to_str().unwrap());
+        let md = std::fs::symlink_metadata(&p).unwrap();
+        assert!(
+            md.file_type().is_file(),
+            "private copy must be a regular file"
+        );
+        assert_eq!(md.ino(), std::fs::metadata(&real).unwrap().ino());
+        // A package upgrade replaces the target; the private copy keeps v1.
+        std::fs::remove_file(&real).unwrap();
+        std::fs::write(&real, b"version-2").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"v1");
     }
 
     #[test]

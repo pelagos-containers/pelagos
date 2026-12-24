@@ -347,7 +347,7 @@ the replaced (deleted) binary is reported by `needrestart` (run by
 `unattended-upgrade` after any dpkg upgrade) as an outdated service, and `needrestart`
 restarts it, which reaps the sandbox and recreates every pod on the node that was
 started before the rollout. The CRI therefore starts pause units from
-`/var/lib/pelagos/pause-bin/pelagos-<inode>-<size>`, a hard link (or copy, across
+`/var/lib/pelagos/pause-bin/pelagos-<inode>-<size>`, a hard link (of the symlink-resolved regular file; `/usr/local/bin/pelagos` is a symlink on package installs) (or copy, across
 filesystems) of the binary current at sandbox creation. A rollout produces a new inode
 and so a new name; the old name stays on disk while any process runs it and is removed
 by a best-effort sweep once none does. Sandboxes created before this change still run
