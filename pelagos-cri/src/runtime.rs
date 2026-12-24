@@ -3799,6 +3799,10 @@ async fn spawn_sandbox_pause(
 /// flags (`--host-ipc` / `--host-net` / `--pod-pid`).
 async fn spawn_sandbox_pause_proc(bin: &str, id: &str, pause_argv: &[&str]) -> Result<i32, Status> {
     if scope::systemd_available() {
+        let dir = std::path::Path::new(scope::PAUSE_BIN_DIR);
+        let private = scope::private_pause_binary_in(dir, bin);
+        scope::gc_private_pause_binaries(dir, &private);
+        let bin = private.as_str();
         let unit = scope::sandbox_unit(id);
         // A re-run for the same sandbox id would collide with a lingering unit;
         // clear any stale one first (best effort).

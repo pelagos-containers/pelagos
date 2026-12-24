@@ -338,3 +338,17 @@ crictl --runtime-endpoint unix:///run/pelagos/cri.sock start <container-id>
 
 `crictl` (from `cri-tools`) is the standard way to exercise a CRI runtime
 without running a full Kubernetes cluster.
+
+## Pause processes run from a private binary (#689)
+
+Sandbox pause units (`pelagos-sbx-<id>.service`) run for the life of the pod, so they
+outlive any in-place replacement of `/usr/local/bin/pelagos`. A pause still executing
+the replaced (deleted) binary is reported by `needrestart` (run by
+`unattended-upgrade` after any dpkg upgrade) as an outdated service, and `needrestart`
+restarts it, which reaps the sandbox and recreates every pod on the node that was
+started before the rollout. The CRI therefore starts pause units from
+`/var/lib/pelagos/pause-bin/pelagos-<inode>-<size>`, a hard link (or copy, across
+filesystems) of the binary current at sandbox creation. A rollout produces a new inode
+and so a new name; the old name stays on disk while any process runs it and is removed
+by a best-effort sweep once none does. Sandboxes created before this change still run
+the shared path until they are recreated once.

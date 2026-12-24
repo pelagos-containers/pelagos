@@ -170,6 +170,77 @@ pub fn build_service_argv(unit: &str, bin: &str, args: &[&str]) -> Vec<String> {
     v
 }
 
+/// Directory holding the private copies of the pelagos binary that pause
+/// processes run from (#689).
+pub const PAUSE_BIN_DIR: &str = "/var/lib/pelagos/pause-bin";
+
+/// Path of the private pause binary for a source binary identified by its inode
+/// and size. A rollout that replaces `/usr/local/bin/pelagos` creates a new inode,
+/// so it gets a new name; the old name keeps the old inode alive and not deleted.
+fn private_pause_path(dir: &std::path::Path, ino: u64, len: u64) -> std::path::PathBuf {
+    dir.join(format!("pelagos-{}-{}", ino, len))
+}
+
+/// Make `bin` available under a name that a package rollout will never delete,
+/// and return that path (falls back to `bin` on any error).
+///
+/// Pause processes run for the life of a pod. If they ran from
+/// `/usr/local/bin/pelagos`, the next in-place replacement of that file would
+/// leave them executing a deleted binary, which `needrestart` (run by
+/// unattended-upgrade) treats as an outdated service and restarts, taking every
+/// surviving pod sandbox on the node down with it (#689).
+pub fn private_pause_binary_in(dir: &std::path::Path, bin: &str) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let go = || -> std::io::Result<std::path::PathBuf> {
+        let md = std::fs::metadata(bin)?;
+        let dst = private_pause_path(dir, md.ino(), md.len());
+        if dst.exists() {
+            return Ok(dst);
+        }
+        std::fs::create_dir_all(dir)?;
+        // Hard link keeps the inode (and costs no space) when on one filesystem;
+        // otherwise copy via a temp name so a half-written file is never run.
+        if std::fs::hard_link(bin, &dst).is_err() {
+            let tmp = dir.join(format!(".tmp-{}-{}", std::process::id(), md.ino()));
+            std::fs::copy(bin, &tmp)?;
+            std::fs::rename(&tmp, &dst)?;
+        }
+        Ok(dst)
+    };
+    match go() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            log::warn!(
+                "private pause binary for {} unavailable ({}); using it directly",
+                bin,
+                e
+            );
+            bin.to_string()
+        }
+    }
+}
+
+/// Remove private pause binaries no live process is executing. Best effort.
+pub fn gc_private_pause_binaries(dir: &std::path::Path, keep: &str) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut in_use = std::collections::HashSet::new();
+    if let Ok(procs) = std::fs::read_dir("/proc") {
+        for e in procs.flatten() {
+            if let Ok(t) = std::fs::read_link(e.path().join("exe")) {
+                in_use.insert(t);
+            }
+        }
+    }
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.to_string_lossy() != keep && !in_use.contains(&p) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
 /// Query the `MainPID` of a transient service unit. Returns `None` if the unit is
 /// unknown, inactive, or systemd reports PID 0 (not yet started / already gone).
 pub async fn service_main_pid(unit: &str) -> Option<i32> {
@@ -218,6 +289,48 @@ pub async fn stop_unit(unit: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn private_pause_binary_survives_replacement_of_the_source() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("pelagos");
+        std::fs::write(&src, b"v1").unwrap();
+        let dir = d.path().join("pause-bin");
+        let p1 = private_pause_binary_in(&dir, src.to_str().unwrap());
+        assert_ne!(p1, src.to_str().unwrap());
+        assert_eq!(std::fs::read(&p1).unwrap(), b"v1");
+        // Same source, same private path (no new copy per sandbox).
+        assert_eq!(p1, private_pause_binary_in(&dir, src.to_str().unwrap()));
+        // Rollout: the installer removes and recreates the file.
+        std::fs::remove_file(&src).unwrap();
+        std::fs::write(&src, b"version-2").unwrap();
+        let p2 = private_pause_binary_in(&dir, src.to_str().unwrap());
+        assert_ne!(p1, p2);
+        assert_eq!(
+            std::fs::read(&p1).unwrap(),
+            b"v1",
+            "old pause keeps its binary"
+        );
+        assert_eq!(std::fs::read(&p2).unwrap(), b"version-2");
+    }
+
+    #[test]
+    fn private_pause_binary_falls_back_when_source_missing() {
+        let d = tempfile::tempdir().unwrap();
+        let got = private_pause_binary_in(d.path(), "/nonexistent/pelagos");
+        assert_eq!(got, "/nonexistent/pelagos");
+    }
+
+    #[test]
+    fn gc_removes_unused_private_binaries_but_keeps_current() {
+        let d = tempfile::tempdir().unwrap();
+        let (a, b) = (d.path().join("pelagos-1-1"), d.path().join("pelagos-2-2"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"y").unwrap();
+        gc_private_pause_binaries(d.path(), b.to_str().unwrap());
+        assert!(!a.exists());
+        assert!(b.exists());
+    }
+
     use super::*;
 
     #[test]
