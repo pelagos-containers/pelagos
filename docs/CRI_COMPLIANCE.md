@@ -362,3 +362,17 @@ the CNI/Cilium endpoint and the `pcri-<id>` network namespace are released in th
 order as `StopPodSandbox`: SIGTERM the pause and wait for it to exit, `systemctl stop` the
 unit, CNI DEL, delete the netns. The release runs off the state lock and off the RPC
 response path. Orphans created by earlier versions are not swept automatically.
+
+### Opt-in orphan sweep (#692)
+
+Orphans left by versions before the fix above (pause units with no sandbox record, with
+their `pcri-<id>` netns and CNI/Cilium endpoint) are released by an opt-in sweep:
+
+- `--orphan-sweep-min-age-mins N` (default 0 = off) enables it. Every 5 minutes it lists
+  active `pelagos-sbx-*.service` units, skips any owned by a sandbox record or active for
+  less than N minutes (a sandbox mid-creation is young), and releases the rest in
+  `StopPodSandbox` order: SIGTERM and drain the pause, `systemctl stop`, CNI DEL (container
+  id and netns only, the pod name is unknown), delete the netns.
+- `--orphan-sweep-dry-run` only logs, once per unit: `orphan sweep (dry-run): would release
+  unit ... netns ... present|absent`. Compare that list with the node's own before enabling
+  the real sweep.

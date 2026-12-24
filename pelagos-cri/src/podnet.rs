@@ -160,32 +160,71 @@ pub async fn teardown_pod_network(sandbox_id: &str, sb: &CriSandbox) {
 /// `stop_pod_sandbox`: SIGTERM the pause and wait for it to exit before asking
 /// systemd to stop the unit, and skip the stop if it will not die.
 pub async fn teardown_reaped_sandbox(sandbox_id: &str, sb: &CriSandbox) {
-    if crate::scope::systemd_available() {
-        let unit = crate::scope::sandbox_unit(sandbox_id);
-        let mut drained = true;
-        if let Some(pid) = crate::scope::service_main_pid(&unit).await {
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-            drained = false;
-            for _ in 0..100 {
-                if unsafe { libc::kill(pid, 0) } != 0 {
-                    drained = true;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            }
+    release_pause_unit(sandbox_id).await;
+    teardown_pod_network(sandbox_id, sb).await;
+}
+
+/// SIGTERM a (possibly restarted) pause, wait for it to exit, then stop its
+/// unit. If it will not exit the stop is skipped, as in `stop_pod_sandbox`:
+/// hanging systemd (PID 1) is worse than leaking a unit.
+async fn release_pause_unit(sandbox_id: &str) {
+    if !crate::scope::systemd_available() {
+        return;
+    }
+    let unit = crate::scope::sandbox_unit(sandbox_id);
+    let mut drained = true;
+    if let Some(pid) = crate::scope::service_main_pid(&unit).await {
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
         }
-        if drained {
-            crate::scope::stop_unit(&unit).await;
-        } else {
-            log::warn!(
-                "reap {sandbox_id}: restarted pause did not exit; skipping `systemctl stop` \
-                 to avoid wedging PID 1"
-            );
+        drained = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                drained = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    teardown_pod_network(sandbox_id, sb).await;
+    if drained {
+        crate::scope::stop_unit(&unit).await;
+    } else {
+        log::warn!(
+            "release {sandbox_id}: pause did not exit; skipping `systemctl stop` to avoid wedging PID 1"
+        );
+    }
+}
+
+/// Name of the netns a CNI sandbox with this id was given (see
+/// `setup_pod_network`).
+pub fn orphan_netns_name(sandbox_id: &str) -> String {
+    format!("pcri-{}", &sandbox_id[..sandbox_id.len().min(12)])
+}
+
+/// Release an orphan pause unit that has no sandbox record (#692 sweep): stop
+/// the unit, then, if its netns still exists, CNI DEL (container id and netns
+/// are enough for the plugins; the pod name/uid are unknown) and delete it.
+pub async fn release_orphan(sandbox_id: &str, netns_present: bool) {
+    release_pause_unit(sandbox_id).await;
+    if !netns_present {
+        return;
+    }
+    let ns = orphan_netns_name(sandbox_id);
+    if let Some(conf) = cni::find_cni_conf() {
+        cni::cni_del_bounded(
+            sandbox_id.to_string(),
+            format!("/run/netns/{ns}"),
+            conf,
+            cni::port_mapping_cap_args(&[]),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+        .await;
+    } else {
+        log::warn!("orphan {sandbox_id}: no CNI config found; deleting netns without CNI DEL");
+    }
+    let _ = tokio::task::spawn_blocking(move || cni::delete_netns(&ns)).await;
 }
 
 // ── shim-backed sandboxes ────────────────────────────────────────────────────
