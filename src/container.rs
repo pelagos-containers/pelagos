@@ -1747,7 +1747,22 @@ unsafe fn do_pivot_root(new_root: &std::path::Path, put_old_name: &str) -> io::R
     std::env::set_current_dir("/")?;
 
     // Detach and remove the old root.
+    //
+    // First take the old root's mounts out of every peer group (#695). A bind
+    // with `rshared`/`rslave` propagation keeps the copied submounts in the same
+    // peer group as the old root's originals; detaching the old root would then
+    // propagate the unmount to those copies, so submounts that existed before the
+    // container started (a kubelet hostPath, KubeVirt's container-disk binds)
+    // silently vanished from the container. runc does the same before its
+    // unmount of the old root.
     let put_old_rel = CString::new(put_old_name).unwrap();
+    libc::mount(
+        std::ptr::null(),
+        put_old_rel.as_ptr(),
+        std::ptr::null(),
+        libc::MS_REC | libc::MS_PRIVATE,
+        std::ptr::null(),
+    );
     libc::umount2(put_old_rel.as_ptr(), libc::MNT_DETACH);
     // Best-effort rmdir; ignored if non-empty or otherwise fails.
     libc::rmdir(put_old_rel.as_ptr());
