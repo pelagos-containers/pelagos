@@ -154,6 +154,40 @@ pub async fn teardown_pod_network(sandbox_id: &str, sb: &CriSandbox) {
     log::debug!("StopPodSandbox {} step=delete_netns DONE", sandbox_id);
 }
 
+/// Release a sandbox that was reaped because its pause "went away" (#692): stop
+/// its pause unit if systemd brought it back (needrestart, `systemctl restart`),
+/// then CNI DEL and delete the netns. Same order and drain rule as
+/// `stop_pod_sandbox`: SIGTERM the pause and wait for it to exit before asking
+/// systemd to stop the unit, and skip the stop if it will not die.
+pub async fn teardown_reaped_sandbox(sandbox_id: &str, sb: &CriSandbox) {
+    if crate::scope::systemd_available() {
+        let unit = crate::scope::sandbox_unit(sandbox_id);
+        let mut drained = true;
+        if let Some(pid) = crate::scope::service_main_pid(&unit).await {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            drained = false;
+            for _ in 0..100 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    drained = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        if drained {
+            crate::scope::stop_unit(&unit).await;
+        } else {
+            log::warn!(
+                "reap {sandbox_id}: restarted pause did not exit; skipping `systemctl stop` \
+                 to avoid wedging PID 1"
+            );
+        }
+    }
+    teardown_pod_network(sandbox_id, sb).await;
+}
+
 // ── shim-backed sandboxes ────────────────────────────────────────────────────
 //
 // Not called from the CRI request path yet: the backend wiring item of epic
