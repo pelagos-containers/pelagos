@@ -13,6 +13,7 @@ mod image;
 mod imgvol;
 mod invoke;
 mod netns_native;
+mod orphan_sweep;
 mod podnet;
 mod runtime;
 mod scope;
@@ -65,6 +66,14 @@ struct Args {
     /// density at the risk of filling `/dev/shm`.
     #[clap(long, default_value_t = 1.0)]
     shim_shm_overcommit: f64,
+    /// Release `pelagos-sbx-*` pause units that no sandbox record owns and that
+    /// have been active at least this many minutes, with their netns and CNI
+    /// endpoint (#692). 0 (default) disables the sweep.
+    #[clap(long, default_value_t = 0)]
+    orphan_sweep_min_age_mins: u64,
+    /// With the sweep enabled, only log what it would release.
+    #[clap(long)]
+    orphan_sweep_dry_run: bool,
 }
 
 /// Parse `NAME=BINARY` pairs; rejects empty or reserved names.
@@ -220,6 +229,21 @@ async fn async_run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
             loop {
                 tick.tick().await;
                 reaper_state.reconcile_stale_sandboxes().await;
+            }
+        });
+    }
+
+    // Opt-in sweep of orphan pause units left by earlier reaps (#692).
+    if args.orphan_sweep_min_age_mins > 0 {
+        let sweep_state = app_state.clone();
+        let min_age = std::time::Duration::from_secs(args.orphan_sweep_min_age_mins * 60);
+        let dry_run = args.orphan_sweep_dry_run;
+        tokio::spawn(async move {
+            let mut logged = std::collections::HashSet::new();
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                orphan_sweep::sweep(&sweep_state, min_age, dry_run, &mut logged).await;
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
             }
         });
     }
